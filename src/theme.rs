@@ -5,7 +5,7 @@
 use std::fmt::Write;
 
 /// The built-in default theme, embedded from the repository's themes folder.
-pub const BUILTIN: &str = include_str!("../themes/dusk.ini");
+pub const BUILTIN: &str = include_str!("../themes/classic.ini");
 /// Theme files above this size are not read.
 pub const MAX_BYTES: usize = 64 * 1024;
 
