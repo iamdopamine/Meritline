@@ -16,3 +16,5 @@ pub mod profile_language;
 pub mod settings;
 
 pub mod prompts;
+
+mod sony_input;

@@ -1,19 +1,29 @@
-//! Experimental input gate, scoped to the observed LARP AMD 4.6.1 host image.
-//! Never blocks input system-wide, edits game memory, or disables achievement hooks.
-//! Unknown host / altered imports => no patch. The overlay polls its own Win32 imports.
-use super::{images, log, patch_if, protection, read_slot};
+//! Experimental host-only input gate. Discover PE imports by name and verify
+//! their resolved exports. Never hook SDL globally or patch executable code.
+//! Unknown or ambiguous paths fail open. The overlay keeps its own input APIs.
+use super::{images, log, patch_if, read_slot};
 use crate::win::*;
 use std::ffi::{c_void,CStr};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use std::sync::{Mutex,OnceLock};
 use std::time::{Duration,Instant};
 
-// Inspected from bin/larp.exe in the tested AMD 4.6.1 distribution.
-const HOST_SIZE:usize=0x02d8e000;
-const HOST_TIMESTAMP:u32=0x6b17cba9;
-const DATA_RVA:usize=0x00cd3000;
-const DATA_SIZE:usize=0x02053a80;
 static HOST:AtomicUsize=AtomicUsize::new(0);
+static DATA_START:AtomicUsize=AtomicUsize::new(0);
+static DATA_END:AtomicUsize=AtomicUsize::new(0);
+static GATE_READY:AtomicBool=AtomicBool::new(false);
+static COUNT_KEY:AtomicUsize=AtomicUsize::new(0);
+static COUNT_RAW:AtomicUsize=AtomicUsize::new(0);
+static COUNT_RAW_HID:AtomicUsize=AtomicUsize::new(0);
+static COUNT_PAD:AtomicUsize=AtomicUsize::new(0);
+static COUNT_DISPATCH:AtomicUsize=AtomicUsize::new(0);
+static COUNT_SDL_BUTTON:AtomicUsize=AtomicUsize::new(0);
+static COUNT_SDL_AXIS:AtomicUsize=AtomicUsize::new(0);
+fn report_counts(){
+    let [key,raw,pad,msg,button,axis]=[&COUNT_KEY,&COUNT_RAW,&COUNT_PAD,&COUNT_DISPATCH,&COUNT_SDL_BUTTON,&COUNT_SDL_AXIS].map(|v|v.swap(0,Ordering::Relaxed));
+    let hid=COUNT_RAW_HID.swap(0,Ordering::Relaxed);
+    log(&format!("input lock: blocked calls key={key} raw={raw} xinput={pad} messages={msg} sdl_button={button} sdl_axis={axis}; unfiltered_raw_hid={hid}"));
+}
 static GAME:AtomicUsize=AtomicUsize::new(0);
 static ESCAPE:AtomicBool=AtomicBool::new(false);
 static ORIG_KEY:AtomicUsize=AtomicUsize::new(0);
@@ -26,16 +36,17 @@ static SDL_AXIS:AtomicUsize=AtomicUsize::new(0);
 static SDL_BUTTON_HOOKED:AtomicBool=AtomicBool::new(false);
 static SDL_AXIS_HOOKED:AtomicBool=AtomicBool::new(false);
 static SDL_REPORTED:AtomicBool=AtomicBool::new(false);
+static SDL_TABLE_HOOKED:AtomicBool=AtomicBool::new(false);
 
 fn active()->bool {
     let h=GAME.load(Ordering::Acquire);
     h!=0 && unsafe{GetForegroundWindow()} as usize==h
 }
-pub fn installed()->bool {HOST.load(Ordering::Acquire)!=0}
+pub fn installed()->bool {GATE_READY.load(Ordering::Acquire)}
 pub fn set(game:HANDLE){
-    let h=if HOST.load(Ordering::Acquire)!=0{game as usize}else{0};
+    let h=if installed(){game as usize}else{0};
     let before=GAME.swap(h,Ordering::AcqRel);
-    if before!=h {log(if h==0{"input lock: released"}else{"input lock: active (host input only)"});}
+    if before!=h {if before!=0 {report_counts();} log(if h==0{"input lock: released"}else{"input lock: active (verified host paths only)"});}
 }
 pub struct EscapeBypass;
 impl Drop for EscapeBypass {fn drop(&mut self){ESCAPE.store(false,Ordering::Release);}}
@@ -44,12 +55,13 @@ fn escape_allowed(vk:u32)->bool {vk==0x1b && ESCAPE.load(Ordering::Acquire)}
 
 unsafe extern "system" fn key(vk:i32)->i16 {
     let f:unsafe extern "system" fn(i32)->i16=std::mem::transmute(ORIG_KEY.load(Ordering::Acquire));
-    if active()&&!escape_allowed(vk as u32){0}else{f(vk)}
+    if active()&&!escape_allowed(vk as u32){COUNT_KEY.fetch_add(1,Ordering::Relaxed);0}else{f(vk)}
 }
 unsafe extern "system" fn pad(index:u32,out:*mut XINPUT_STATE)->u32 {
     let f:unsafe extern "system" fn(u32,*mut XINPUT_STATE)->u32=std::mem::transmute(ORIG_PAD.load(Ordering::Acquire));
     let r=f(index,out);
     if r==0&&!out.is_null()&&active(){
+        COUNT_PAD.fetch_add(1,Ordering::Relaxed);
         // A distinct packet number makes consumers notice the neutral state.
         let packet=(*out).packet ^ 0x80000000;
         *out=XINPUT_STATE{packet,..XINPUT_STATE::default()};
@@ -87,7 +99,9 @@ unsafe extern "system" fn raw(h:HANDLE,cmd:u32,data:*mut c_void,size:*mut u32,he
     let f:unsafe extern "system" fn(HANDLE,u32,*mut c_void,*mut u32,u32)->u32=std::mem::transmute(ORIG_RAW.load(Ordering::Acquire));
     let r=f(h,cmd,data,size,header);
     if active()&&cmd==0x10000003&&header==24&&!data.is_null()&&r>=24&&r<=1024*1024 {
-        filter_raw(std::slice::from_raw_parts_mut(data.cast::<u8>(),r as usize),ESCAPE.load(Ordering::Acquire));
+        let packet=std::slice::from_raw_parts_mut(data.cast::<u8>(),r as usize);
+        match u32::from_le_bytes(packet[0..4].try_into().unwrap()) {0|1=>{COUNT_RAW.fetch_add(1,Ordering::Relaxed);},2=>{COUNT_RAW_HID.fetch_add(1,Ordering::Relaxed);},_=>{}}
+        filter_raw(packet,ESCAPE.load(Ordering::Acquire));
     }
     r
 }
@@ -97,18 +111,18 @@ unsafe extern "system" fn dispatch(m:*const MSG)->isize {
         let msg=(*m).message;
         // Only input directed to the game window. Preserve release, close, focus,
         // system commands and raw-input cleanup (handled by the raw-data filter).
-        if matches!(msg,0x100|0x102|0x104|0x106|0x109) && !escape_allowed((*m).wparam as u32){return 0;}
-        if matches!(msg,0x200|0x201|0x203|0x204|0x206|0x207|0x209|0x20a|0x20b|0x20d|0x20e){return 0;}
+        if matches!(msg,0x100|0x102|0x104|0x106|0x109) && !escape_allowed((*m).wparam as u32){COUNT_DISPATCH.fetch_add(1,Ordering::Relaxed);return 0;}
+        if matches!(msg,0x200|0x201|0x203|0x204|0x206|0x207|0x209|0x20a|0x20b|0x20d|0x20e){COUNT_DISPATCH.fetch_add(1,Ordering::Relaxed);return 0;}
     }
     f(m)
 }
 unsafe extern "C" fn sdl_button(p:HANDLE,b:i32)->bool {
     let f:unsafe extern "C" fn(HANDLE,i32)->bool=std::mem::transmute(SDL_BUTTON.load(Ordering::Acquire));
-    if active(){false}else{f(p,b)}
+    if active(){COUNT_SDL_BUTTON.fetch_add(1,Ordering::Relaxed);false}else{f(p,b)}
 }
 unsafe extern "C" fn sdl_axis(p:HANDLE,b:i32)->i16 {
     let f:unsafe extern "C" fn(HANDLE,i32)->i16=std::mem::transmute(SDL_AXIS.load(Ordering::Acquire));
-    if active(){0}else{f(p,b)}
+    if active(){COUNT_SDL_AXIS.fetch_add(1,Ordering::Relaxed);0}else{f(p,b)}
 }
 unsafe extern "system" fn proc_lookup(m:HANDLE,n:*const u8)->*mut c_void {
     let f:unsafe extern "system" fn(HANDLE,*const u8)->*mut c_void=std::mem::transmute(ORIG_PROC.load(Ordering::Acquire));
@@ -119,56 +133,126 @@ unsafe extern "system" fn proc_lookup(m:HANDLE,n:*const u8)->*mut c_void {
     let sdl=GetModuleHandleW(wide("SDL3.dll").as_ptr());
     if sdl.is_null()||m!=sdl{return ptr;}
     match name{
-        b"SDL_GetGamepadButton"=>{SDL_BUTTON.store(ptr as usize,Ordering::Release);SDL_BUTTON_HOOKED.store(true,Ordering::Release);sdl_button as *const () as *mut c_void}
-        b"SDL_GetGamepadAxis"=>{SDL_AXIS.store(ptr as usize,Ordering::Release);SDL_AXIS_HOOKED.store(true,Ordering::Release);sdl_axis as *const () as *mut c_void}
+        b"SDL_GetGamepadButton"=>{SDL_BUTTON.store(ptr as usize,Ordering::Release);SDL_BUTTON_HOOKED.store(true,Ordering::Release);GATE_READY.store(true,Ordering::Release);sdl_button as *const () as *mut c_void}
+        b"SDL_GetGamepadAxis"=>{SDL_AXIS.store(ptr as usize,Ordering::Release);SDL_AXIS_HOOKED.store(true,Ordering::Release);GATE_READY.store(true,Ordering::Release);sdl_axis as *const () as *mut c_void}
         _=>ptr
     }
 }
 
+// All reads are bounded by SizeOfImage and performed through ReadProcessMemory.
+// Parse PE32+ headers, import names and section layout rather than hardcoded RVAs.
+struct Pe {base:usize,size:usize,imports:usize,import_size:usize,data:Option<(usize,usize)>}
+impl Pe {
+    fn bytes<const N:usize>(&self,rva:usize)->Option<[u8;N]>{
+        if rva.checked_add(N)? > self.size{return None;}
+        let mut b=[0;N];let mut n=0;
+        let ok=unsafe{ReadProcessMemory(GetCurrentProcess(),self.base.checked_add(rva)? as *const c_void,b.as_mut_ptr().cast(),N,&mut n)};
+        (ok!=0&&n==N).then_some(b)
+    }
+    fn u16(&self,r:usize)->Option<u16>{Some(u16::from_le_bytes(self.bytes(r)?))}
+    fn u32(&self,r:usize)->Option<u32>{Some(u32::from_le_bytes(self.bytes(r)?))}
+    fn u64(&self,r:usize)->Option<u64>{Some(u64::from_le_bytes(self.bytes(r)?))}
+    fn name(&self,r:usize)->Option<String>{
+        if r>=self.size{return None;}
+        if let Some(buf)=self.bytes::<256>(r) {
+            if let Some(end)=buf.iter().position(|&c|c==0){return std::str::from_utf8(&buf[..end]).ok().filter(|s|s.is_ascii()).map(str::to_owned);}
+            return None;
+        }
+        let mut b=Vec::new();
+        for i in 0..256 {let c=self.bytes::<1>(r.checked_add(i)?)?[0];if c==0{return String::from_utf8(b).ok();} if !c.is_ascii(){return None;} b.push(c);}
+        None
+    }
+    fn open(base:usize,size:usize)->Option<Self>{
+        let mut p=Self{base,size,imports:0,import_size:0,data:None};
+        if p.u16(0)?!=0x5a4d{return None;}
+        let pe=p.u32(0x3c)? as usize;
+        if pe>0x10000||p.u32(pe)?!=0x4550||p.u16(pe+4)?!=0x8664{return None;}
+        let sections=p.u16(pe+6)? as usize;let opt_size=p.u16(pe+20)? as usize;let opt=pe+24;
+        if sections==0||sections>96||opt_size<128||p.u16(opt)?!=0x20b||p.u32(opt+56)? as usize!=size||p.u32(opt+108)?<2{return None;}
+        p.imports=p.u32(opt+120)? as usize;p.import_size=p.u32(opt+124)? as usize;
+        if p.imports==0||p.import_size<20||p.imports.checked_add(p.import_size)? > size{return None;}
+        for i in 0..sections {
+            let r=opt+opt_size+i*40;
+            let name=p.bytes::<8>(r)?;
+            if &name==b".data\0\0\0" {
+                let len=p.u32(r+8)? as usize;let start=p.u32(r+12)? as usize;let flags=p.u32(r+36)?;
+                if len>0&&len<=128*1024*1024&&start.checked_add(len)?<=size&&flags&0x80000000!=0&&flags&0x20000000==0{
+                    p.data=Some((base.checked_add(start)?,base.checked_add(start+len)?));
+                }
+            }
+        }
+        Some(p)
+    }
+    fn import_slots(&self)->Option<Vec<(String,String,usize)>>{
+        let mut out=Vec::new();
+        for i in 0..(self.import_size/20).min(512){
+            let r=self.imports+i*20;let lookup=self.u32(r)? as usize;let name=self.u32(r+12)? as usize;let iat=self.u32(r+16)? as usize;
+            if lookup==0&&name==0&&iat==0{return Some(out);}
+            if lookup==0||iat==0||name==0{continue;}
+            let dll=self.name(name)?.to_ascii_lowercase();
+            if !matches!(dll.as_str(),"user32.dll"|"kernel32.dll"|"xinput1_4.dll"|"sdl3.dll"){continue;}
+            let mut ended=false;
+            for j in 0..8192 {
+                let offset=j*8;let item=self.u64(lookup.checked_add(offset)?)?;
+                if item==0{ended=true;break;}
+                if item>>63!=0{continue;}
+                let name_rva=usize::try_from(item).ok()?.checked_add(2)?;
+                let symbol=self.name(name_rva)?;
+                let slot=iat.checked_add(offset)?;
+                if slot.checked_add(8)? > self.size||slot%8!=0{return None;}
+                out.push((dll.clone(),symbol,self.base.checked_add(slot)?));
+            }
+            if !ended{return None;}
+        }
+        None
+    }
+}
 pub unsafe fn install(){
     let main=GetModuleHandleW(std::ptr::null()) as usize;
     let Some(host)=images().into_iter().find(|i|i.base==main) else{log("input lock: main image unavailable; no changes");return;};
     log(&format!("input lock: host name={} image_size=0x{:x}",host.name,host.size));
-    if host.name!="larp.exe"||host.size!=HOST_SIZE{log("input lock: unsupported host; no changes");return;}
-    if protection(host.base,0x200).is_none() || (host.base as *const u16).read()!=0x5a4d {return;}
-    let pe=(host.base as *const u8).add(0x3c).cast::<u32>().read_unaligned() as usize;
-    if pe>0x180 || ((host.base+pe) as *const u32).read_unaligned()!=0x4550 || ((host.base+pe+8) as *const u32).read_unaligned()!=HOST_TIMESTAMP {log("input lock: host fingerprint mismatch");return;}
-    let u=GetModuleHandleW(wide("user32.dll").as_ptr());
-    let x=GetModuleHandleW(wide("xinput1_4.dll").as_ptr());
-    let k=GetModuleHandleW(wide("kernel32.dll").as_ptr());
-    if u.is_null()||x.is_null()||k.is_null(){log("input lock: required libraries missing");return;}
-    let spec:[(usize,HANDLE,&[u8],usize,&AtomicUsize);5]=[
-        (0x9f3960,u,b"GetAsyncKeyState\0",key as *const () as usize,&ORIG_KEY),
-        (0x9f3980,u,b"GetRawInputData\0",raw as *const () as usize,&ORIG_RAW),
-        (0x9f3ae8,x,b"XInputGetState\0",pad as *const () as usize,&ORIG_PAD),
-        (0x9f3a58,u,b"DispatchMessageW\0",dispatch as *const () as usize,&ORIG_DISPATCH),
-        (0x9f3878,k,b"GetProcAddress\0",proc_lookup as *const () as usize,&ORIG_PROC),
+    if host.name!="larp.exe"{log("input lock: unsupported host name; no changes");return;}
+    let Some(pe)=Pe::open(main,host.size) else{log("input lock: invalid PE64 layout; no changes");return;};
+    let Some(slots)=pe.import_slots() else{log("input lock: invalid import table; no changes");return;};
+    let spec:[(&str,&str,usize,&AtomicUsize);7]=[
+        ("user32.dll","GetAsyncKeyState",key as *const () as usize,&ORIG_KEY),
+        ("user32.dll","GetRawInputData",raw as *const () as usize,&ORIG_RAW),
+        ("xinput1_4.dll","XInputGetState",pad as *const () as usize,&ORIG_PAD),
+        ("user32.dll","DispatchMessageW",dispatch as *const () as usize,&ORIG_DISPATCH),
+        ("kernel32.dll","GetProcAddress",proc_lookup as *const () as usize,&ORIG_PROC),
+        ("sdl3.dll","SDL_GetGamepadButton",sdl_button as *const () as usize,&SDL_BUTTON),
+        ("sdl3.dll","SDL_GetGamepadAxis",sdl_axis as *const () as usize,&SDL_AXIS),
     ];
-    let mut plan=Vec::new();
-    for (rva,dll,name,hook,store) in spec {
-        let slot=host.base+rva;
-        let expected=GetProcAddress(dll,name.as_ptr()) as usize;
-        if expected==0||read_slot(slot)!=Some(expected){log("input lock: import mismatch; no changes");return;}
-        store.store(expected,Ordering::Release);
-        plan.push((slot,expected,hook));
-    }
-    for (i,&(slot,expected,hook)) in plan.iter().enumerate(){
-        if !patch_if(slot,expected,hook){
-            for &(a,b,c) in plan[..i].iter().rev(){let _=patch_if(a,c,b);}
-            log("input lock: patch failed; gate disabled");return;
+    let mut count=0;
+    for (dll,name,hook,store) in spec {
+        let module=GetModuleHandleW(wide(dll).as_ptr());
+        if module.is_null(){continue;}
+        let mut c=name.as_bytes().to_vec();c.push(0);
+        let expected=GetProcAddress(module,c.as_ptr()) as usize;
+        if expected==0||!super::executable(expected){continue;}
+        for (_,_,slot) in slots.iter().filter(|(d,n,_)|d.as_str()==dll&&n.as_str()==name) {
+            if read_slot(*slot)!=Some(expected){log(&format!("input lock: skipped {name}; resolved export mismatch"));continue;}
+            store.store(expected,Ordering::Release);
+            if patch_if(*slot,expected,hook){
+                count+=1;
+                if name!="GetProcAddress"{GATE_READY.store(true,Ordering::Release);}
+                if name=="SDL_GetGamepadButton"{SDL_BUTTON_HOOKED.store(true,Ordering::Release);}
+                if name=="SDL_GetGamepadAxis"{SDL_AXIS_HOOKED.store(true,Ordering::Release);}
+                log(&format!("input lock: verified import {dll}!{name} rva={:#x}",*slot-main));
+            }else{log(&format!("input lock: could not patch {name}; left untouched"));}
         }
     }
+    if let Some((start,end))=pe.data{DATA_START.store(start,Ordering::Release);DATA_END.store(end,Ordering::Release);}
     HOST.store(main,Ordering::Release);
-    log("input lock: verified AMD 4.6.1 host; Win32/XInput gates installed");
+    log(&format!("input lock: adaptive PE import scan complete; {count} hooks; SDL cached table pending"));
 }
 
-// SDL may have resolved its function table before the mod was loaded. Search only
-// the exact verified host's .data section, then require a unique nearby pair of
-// exact SDL export pointers. No heap scans, guessed addresses or code patches.
-// If this layout isn't present, future GetProcAddress calls are still intercepted.
+// Scan only the non-executable writable .data section described by the host PE.
+// Require a unique nearby pair of exact SDL export pointers; fail open otherwise.
 unsafe fn find_sdl_pair(base:usize,button:usize,axis:usize)->Option<(usize,usize)>{
     let mut buttons=Vec::new();let mut axes=Vec::new();
-    let start=base+DATA_RVA;let end=start+DATA_SIZE;
+    let start=DATA_START.load(Ordering::Acquire);let end=DATA_END.load(Ordering::Acquire);
+    if start<base||end<=start{return None;}
     let mut pos=start;
     while pos<end {
         let mut mbi=[0usize;6];
@@ -176,7 +260,7 @@ unsafe fn find_sdl_pair(base:usize,button:usize,axis:usize)->Option<(usize,usize
         let next=mbi[0].checked_add(mbi[3])?.min(end);
         if next<=pos{break;}
         let state=mbi[4] as u32;let protect=(mbi[4]>>32) as u32;
-        if state==0x1000&&protect&0x101==0&&matches!(protect&0xff,0x04|0x08){
+        if mbi[1]==base&&state==0x1000&&protect&0x101==0&&matches!(protect&0xff,0x04|0x08){
             let mut at=pos;
             while at<next {
                 let len=(next-at).min(1024*1024);
@@ -188,7 +272,7 @@ unsafe fn find_sdl_pair(base:usize,button:usize,axis:usize)->Option<(usize,usize
                         if v==axis{axes.push(at+i*8);}
                         if buttons.len()>8||axes.len()>8{return None;}
                     }
-                }
+                } else {return None;}
                 at+=len;
             }
         }
@@ -204,34 +288,46 @@ pub fn poll_sdl(){
     if base==0{return;}
     if SDL_BUTTON_HOOKED.load(Ordering::Acquire)&&SDL_AXIS_HOOKED.load(Ordering::Acquire){
         if !SDL_REPORTED.swap(true,Ordering::AcqRel){log("input lock: SDL3 button/axis hooks available");}
-        return;
     }
-    if active(){return;}
+    if SDL_TABLE_HOOKED.load(Ordering::Acquire)||active(){return;}
     let Ok(mut state)=POLL.get_or_init(||Mutex::new((Instant::now(),0))).lock() else{return;};
-    if state.1>=3||state.0.elapsed()<Duration::from_secs(5){return;}
+    if state.1>=12||(state.1!=0&&state.0.elapsed()<Duration::from_secs(3)){return;}
     state.0=Instant::now();state.1+=1;
     unsafe {
         let sdl=GetModuleHandleW(wide("SDL3.dll").as_ptr());
         if !sdl.is_null(){
             let b=GetProcAddress(sdl,b"SDL_GetGamepadButton\0".as_ptr()) as usize;
             let a=GetProcAddress(sdl,b"SDL_GetGamepadAxis\0".as_ptr()) as usize;
-            if b!=0&&a!=0 {
+            if b!=0&&a!=0&&super::executable(b)&&super::executable(a) {
                 if let Some((bs,aslot))=find_sdl_pair(base,b,a){
                     SDL_BUTTON.store(b,Ordering::Release);SDL_AXIS.store(a,Ordering::Release);
                     let bh=sdl_button as *const () as usize;let ah=sdl_axis as *const () as usize;
                     if patch_if(bs,b,bh){
-                        if patch_if(aslot,a,ah){SDL_BUTTON_HOOKED.store(true,Ordering::Release);SDL_AXIS_HOOKED.store(true,Ordering::Release);log("input lock: SDL3 button/axis table verified and gated");return;}
+                        if patch_if(aslot,a,ah){SDL_BUTTON_HOOKED.store(true,Ordering::Release);SDL_AXIS_HOOKED.store(true,Ordering::Release);SDL_TABLE_HOOKED.store(true,Ordering::Release);GATE_READY.store(true,Ordering::Release);log(&format!("input lock: SDL3 button/axis table verified and gated; button_rva={:#x} axis_rva={:#x}",bs-base,aslot-base));return;}
                         let _=patch_if(bs,bh,b);
                     }
                 }
             }
         }
     }
-    if state.1==3 {log("input lock: SDL3 table not verified; controller lock may be incomplete on SDL paths");}
+    if state.1==1||state.1==12 {log(&format!("input lock: SDL3 table not verified (attempt {}); controller lock may be incomplete on SDL paths",state.1));}
 }
 
 #[cfg(test)] mod tests {
     use super::*;
+    fn fixture()->Vec<u8>{
+        let mut b=vec![0u8;0x2000];
+        fn put(b:&mut[u8],r:usize,v:&[u8]){b[r..r+v.len()].copy_from_slice(v);}
+        put(&mut b,0,b"MZ");put(&mut b,0x3c,&0x80u32.to_le_bytes());put(&mut b,0x80,b"PE\0\0");
+        put(&mut b,0x84,&0x8664u16.to_le_bytes());put(&mut b,0x86,&1u16.to_le_bytes());put(&mut b,0x94,&240u16.to_le_bytes());
+        let opt=0x98;put(&mut b,opt,&0x20bu16.to_le_bytes());put(&mut b,opt+56,&0x2000u32.to_le_bytes());put(&mut b,opt+108,&16u32.to_le_bytes());
+        put(&mut b,opt+120,&0x400u32.to_le_bytes());put(&mut b,opt+124,&40u32.to_le_bytes());
+        let sec=opt+240;put(&mut b,sec,b".data\0\0\0");put(&mut b,sec+8,&0x800u32.to_le_bytes());put(&mut b,sec+12,&0x1000u32.to_le_bytes());put(&mut b,sec+36,&0xc0000040u32.to_le_bytes());
+        put(&mut b,0x400,&0x500u32.to_le_bytes());put(&mut b,0x40c,&0x600u32.to_le_bytes());put(&mut b,0x410,&0x700u32.to_le_bytes());
+        put(&mut b,0x500,&0x800u64.to_le_bytes());put(&mut b,0x600,b"USER32.dll\0");put(&mut b,0x802,b"GetAsyncKeyState\0");b
+    }
+    #[test] fn pe_discovers_named_import(){let b=fixture();let base=b.as_ptr() as usize;let p=Pe::open(base,b.len()).unwrap();assert_eq!(p.data,Some((base+0x1000,base+0x1800)));assert_eq!(p.import_slots().unwrap(),vec![("user32.dll".into(),"GetAsyncKeyState".into(),base+0x700)]);}
+    #[test] fn pe_rejects_out_of_bounds_imports(){let mut b=fixture();b[0x98+120..0x98+124].copy_from_slice(&0x1fffu32.to_le_bytes());assert!(Pe::open(b.as_ptr() as usize,b.len()).is_none());}
     #[test] fn raw_key_make_becomes_release(){let mut r=[0u8;40];r[0]=1;r[4]=40;r[30]=0x57;r[32]=0x00;r[33]=1;filter_raw(&mut r,false);assert_eq!(r[26],1);assert_eq!(r[32],1);}
     #[test] fn raw_escape_bypass(){let mut r=[0u8;40];r[0]=1;r[4]=40;r[30]=0x1b;let before=r;filter_raw(&mut r,true);assert_eq!(r,before);}
     #[test] fn raw_mouse_neutral_and_release(){let mut r=[0u8;48];r[4]=48;r[28]=1;r[30]=32;r[36]=20;r[40]=10;filter_raw(&mut r,false);assert_eq!(r[28],2);assert!(r[30..44].iter().all(|v|*v==0));}

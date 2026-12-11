@@ -201,7 +201,7 @@ pub struct Parsed {
 }
 
 impl Theme {
-    /// The default theme (themes/dusk.ini, built into the DLL).
+    /// The default theme (themes/classic.ini, built into the DLL).
     pub fn builtin() -> Theme {
         Theme::parse_over(blank(), BUILTIN).theme
     }
@@ -461,8 +461,8 @@ fn slots(t: &mut Theme) -> Vec<Slot<'_>> {
 mod tests {
     use super::*;
 
-    pub(crate) fn classic() -> Theme {
-        let parsed = Theme::parse(include_str!("../themes/classic.ini"));
+    pub(crate) fn dusk() -> Theme {
+        let parsed = Theme::parse(include_str!("../themes/dusk.ini"));
         assert_eq!(parsed.warnings, Vec::<String>::new());
         assert_eq!(parsed.missing, Vec::<String>::new());
         parsed.theme
@@ -473,10 +473,10 @@ mod tests {
         let parsed = Theme::parse_over(blank(), BUILTIN);
         assert_eq!(parsed.warnings, Vec::<String>::new());
         assert_eq!(parsed.missing, Vec::<String>::new(), "the built-in theme must set every key");
-        assert_eq!(parsed.theme.name, "Dusk");
-        let classic = classic();
-        assert_eq!(classic.name, "Classic");
-        assert_ne!(classic, Theme::builtin());
+        assert_eq!(parsed.theme.name, "Classic");
+        let dusk = dusk();
+        assert_eq!(dusk.name, "Dusk");
+        assert_ne!(dusk, Theme::builtin());
         let midnight = Theme::parse(include_str!("../themes/midnight.ini"));
         assert_eq!((midnight.warnings, midnight.missing), (Vec::<String>::new(), Vec::<String>::new()));
         assert_eq!(midnight.theme.name, "Midnight");
@@ -484,10 +484,10 @@ mod tests {
 
     #[test]
     fn to_ini_round_trips() {
-        for theme in [Theme::builtin(), classic()] {
+        for theme in [Theme::builtin(), dusk()] {
             let text = theme.to_ini();
             // Over a different base, so a key that to_ini left out would show up as a difference.
-            let other = if theme.name == "Dusk" { classic() } else { Theme::builtin() };
+            let other = if theme.name == "Classic" { dusk() } else { Theme::builtin() };
             let parsed = Theme::parse_over(other, &text);
             assert_eq!(parsed.warnings, Vec::<String>::new());
             assert_eq!(parsed.missing, Vec::<String>::new());

@@ -30,7 +30,6 @@ static UNPARSED_BODIES: AtomicUsize = AtomicUsize::new(0);
 fn capture_stats() -> [usize; 5] {
     [&BODY_BYTES_CALLS, &BODY_STRING_CALLS, &PROGRESS_BODIES, &VALID_EVENTS, &UNPARSED_BODIES].map(|v| v.load(Ordering::Relaxed))
 }
-static PAUSE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BYTES: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STRING: AtomicUsize = AtomicUsize::new(0);
 
@@ -185,14 +184,7 @@ unsafe fn install_hooks() {
     if !patch_if(slot, bytes, ha) { log("first slot changed or patch failed; hooks off"); return; }
     if !patch_if(other, string, hb) { let ok = patch_if(slot, ha, bytes); log(&format!("second patch failed; rollback={ok}")); return; }
     log(&format!("hooks in place (image {})",image.name));
-    // Only the exact mapped AMD build observed in the compatibility test.
-    // No pause data is modified. The installer also checks the original game SHA256.
-    if image.name == KNOWN_IMAGES[1] && image.size == 184995840 {
-        PAUSE_BASE.store(image.base, Ordering::Release);
-        log("pause: verified mapped game image; native state reader enabled");
-    } else {
-        log("pause: mapped game image not supported by native state reader");
-    }
+
 }
 
 #[cfg(test)]
@@ -332,9 +324,10 @@ impl Pad {
             Pad { get: (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, GetPadState>(f)), guide_available }
         }
     }
-    fn buttons(&self) -> [u16;4] {
-        let Some(get) = self.get else { return [0;4] };
-        let mut all = [0;4];
+    fn buttons(&self) -> [u16;5] {
+        let mut all = [0;5];
+        all[4] = crate::sony_input::latest().unwrap_or(0);
+        let Some(get) = self.get else { return all; };
         for i in 0..4 {
             let mut state = XINPUT_STATE::default();
             if unsafe { get(i, &mut state) } == 0 {
@@ -345,111 +338,7 @@ impl Pad {
     }
 }
 
-// Experimental native pause via the game's ordinary Escape binding. The state
-// RVAs are documented in larp-amd commit 42f2cf5, mousehook.rs. Never write
-// these flags or suspend game threads. ReadProcessMemory fails closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PauseState { player: u64, user: u8, menu: u8, system: u8, frontend: u8, extra: u32 }
-impl PauseState {
-    fn running(self) -> bool { self.player != 0 && self.user == 0 && self.menu == 0 && self.system == 0 && self.frontend == 0 && self.extra == 0 }
-    fn native_paused(self) -> bool { self.player != 0 && self.system == 0 && (self.user != 0 || self.menu != 0) }
-}
-fn read_game<const N: usize>(base: usize, offset: usize) -> Option<[u8; N]> {
-    if base == 0 || offset.checked_add(N)? > 184995840 { return None; }
-    let address = base.checked_add(offset)?;
-    let mut out = [0u8; N];
-    let mut count = 0usize;
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const c_void, out.as_mut_ptr().cast(), N, &mut count) };
-    (ok != 0 && count == N).then_some(out)
-}
-fn pause_state() -> Option<PauseState> {
-    let base = PAUSE_BASE.load(Ordering::Acquire);
-    let p = PauseState {
-        player: u64::from_le_bytes(read_game::<8>(base, 0x0ab5_6e38)?),
-        user: read_game::<1>(base, 0x0abb_e2e0)?[0],
-        menu: read_game::<1>(base, 0x0abb_e2e1)?[0],
-        system: read_game::<1>(base, 0x0744_6278)?[0],
-        frontend: read_game::<1>(base, 0x0984_8c01)?[0],
-        extra: u32::from_le_bytes(read_game::<4>(base, 0x0745_3ed0)?),
-    };
-    // Reject nonsensical values instead of guessing at a different build.
-    (p.user <= 1 && p.menu <= 1 && p.system <= 1 && p.frontend <= 1).then_some(p)
-}
 fn game_focused(game: HANDLE) -> bool { !game.is_null() && unsafe { GetForegroundWindow() } == game }
-fn escape_pulse(game: HANDLE, expected: PauseState) -> bool {
-    // Ctrl+Shift+Escape would open Task Manager. Wait for the opening chord to
-    // be released, and never send input if focus or native state has changed.
-    let start = Instant::now();
-    loop {
-        if !game_focused(game) { log("pause: focus lost before Escape"); return false; }
-        let held = [0x10,0x11,0x12,0x5b,0x5c,0x1b].iter().any(|&k| unsafe { GetAsyncKeyState(k) } as u16 & 0x8000 != 0);
-        if !held { break; }
-        if start.elapsed() > Duration::from_millis(1500) { log("pause: modifiers or Escape still held; request cancelled"); return false; }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if !game_focused(game) { log("pause: focus lost before injection"); return false; }
-    let current=pause_state();
-    if current != Some(expected) { log(&format!("pause: native state changed before Escape; expected={expected:?} current={current:?}")); return false; }
-    // Initialize the full union, including the unused bytes.
-    let send = |flags| {
-        let mut data = INPUTDATA { alignment_and_size: [0; 4] };
-        data.key = KEYBDINPUT { vk: 0x1b, scan: 0, flags, time: 0, extra: 0 };
-        let input = INPUT { kind: 1, data };
-        (unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) }) == 1
-    };
-    // The host gate is released for this entire transition, as in Preview 1.
-    if !send(0) { log("pause: SendInput Escape down failed"); return false; }
-    log("pause: SendInput Escape down accepted");
-    std::thread::sleep(Duration::from_millis(100));
-    // Always release a key we pressed, even if focus was lost.
-    if !send(2) { let _ = send(2); log("pause: SendInput Escape up failed"); return false; }
-    log("pause: SendInput Escape up accepted");
-    true
-}
-fn request_native_pause(game: HANDLE) -> Option<PauseState> {
-    let Some(before) = pause_state() else { log("pause: unsupported or unreadable native state; no input sent"); return None; };
-    log(&format!("pause: opening state={before:?}"));
-    if !before.running() { log(&format!("pause: existing menu/pause or no gameplay; no input sent; state={before:?}")); return None; }
-    if !escape_pulse(game,before) { log("pause: Escape request skipped/failed"); return None; }
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1200) && game_focused(game) {
-        if let Some(p) = pause_state() {
-            if p.player == before.player && p.native_paused() {
-                log("pause: native pause confirmed; automatic resume armed");
-                return Some(p);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    log(&format!("pause: native pause not confirmed; no automatic resume; state={:?}",pause_state()));
-    None
-}
-fn release_native_pause(game: HANDLE, owned: PauseState) {
-    // Gate is released by the caller before the native Escape transaction.
-    // Resume only if the original owned native pause is still present.
-    std::thread::sleep(Duration::from_millis(180));
-    if !game_focused(game) { log("pause: focus lost; resume manually"); return; }
-    let Some(p) = pause_state() else { log("pause: state unavailable; resume manually"); return; };
-    if p.running() { log("pause: already resumed"); return; }
-    if p != owned || !p.native_paused() { log("pause: state changed; resume manually"); return; }
-    if !escape_pulse(game,p) { log("pause: resume request skipped/failed; resume manually"); return; }
-    let start=Instant::now();
-    while start.elapsed() < Duration::from_millis(1200) && game_focused(game) {
-        if pause_state().is_some_and(|p| p.running()) { log("pause: native resume confirmed"); return; }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    log("pause: resume not confirmed; resume manually if needed");
-}
-#[cfg(test)]
-mod native_pause_tests {
-    use super::*;
-    #[test] fn win64_input_layout() { assert_eq!(std::mem::size_of::<KEYBDINPUT>(),24); assert_eq!(std::mem::size_of::<INPUT>(),40); }
-    #[test] fn no_resume_without_owned_native_pause() {
-        let mut p=PauseState { player:1,user:0,menu:0,system:0,frontend:0,extra:0 };
-        assert!(p.running()); assert!(!p.native_paused()); p.menu=1;
-        assert!(!p.running()); assert!(p.native_paused()); p.system=1; assert!(!p.native_paused());
-    }
-}
 
 const TOAST_IN: f32 = 0.18;
 const TOAST_OUT: f32 = 0.22;
@@ -496,7 +385,7 @@ mod placement_tests {
 }
 
 fn ui(rx: Receiver<(u32, u32)>) {
-    log("MERITLINE 1.1.0 PREVIEW 10 GAME LOCALIZATION: startup");
+    log("MERITLINE 1.2.0 PREVIEW 5 LIVE OVERLAY (NO AUTO PAUSE) + NATIVE HID + THEMES: startup");
     log("toast preview hotkey: Ctrl+Shift+Alt+T (visual/audio only; panel may be open)");
     let class = wide("VictoryAchievements");
     let wc = WNDCLASSW { style: 0, wndproc, cls_extra: 0, wnd_extra: 0, instance: unsafe { GetModuleHandleW(std::ptr::null()) },
@@ -521,6 +410,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let icons = crate::icons::load_all(&state::dir().join("icons"));
     log(&format!("{} icons", icons.iter().filter(|i| i.is_some()).count()));
     let pad = Pad::new();
+    crate::sony_input::start();
     if cfg!(feature="diagnostic-no-input-lock") {
         log("input lock: diagnostic build; no hooks installed");
     } else { unsafe { input_lock::install(); } }
@@ -531,14 +421,13 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let mut list_open = false;
     let mut was_open = false;
     let mut release_deadline: Option<Instant> = None;
-    let mut owned_pause: Option<PauseState> = None;
-    let mut pause_poll = Instant::now();
     let mut prefs = crate::settings::Preferences::load();
     let mut prefs_saved = true;
     let mut settings_open = false;
     let mut settings_page = 0usize;
     let mut settings_row = 0usize;
     log(&format!("settings loaded: {prefs:?}"));
+    if let Err(e) = crate::theme_store::prepare_folder(&state::dir()) { log(&format!("themes: preset preparation failed: {e}")); }
     let mut themes = crate::theme_store::Themes::open(&state::dir(), crate::settings::load_theme());
     let mut theme_folder_error = false;
     let mut last_theme_poll = Instant::now();
@@ -556,7 +445,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let mut capture_error=false;
     let mut pad_capture:Option<(Instant,crate::settings::PadCapture)>=None;
     let mut controller_hint=false;
-    let mut prev_pad = [0u16;4];
+    let mut prev_pad = [0u16;5];
     let mut last_locale = Instant::now() - Duration::from_secs(5);
     let mut previous_locale_read: Option<Option<(crate::locale::Locale,u32)>> = None;
     log("title language: reading native SettingsProfileSettings; no Windows/LARP fallback");
@@ -635,15 +524,6 @@ fn ui(rx: Receiver<(u32, u32)>) {
         let rect_key = rect.map(|r| (r.left,r.top,r.right,r.bottom));
         if rect_key != last_list_rect { list_dirty = true; last_list_rect = rect_key; }
 
-        if pause_poll.elapsed() >= Duration::from_millis(250) {
-            pause_poll = Instant::now();
-            if let Some(owned) = owned_pause {
-                if !focused || pause_state().map_or(true, |p| p.player != owned.player || !p.native_paused()) {
-                    owned_pause = None;
-                    log("pause: ownership lost; no automatic resume");
-                }
-            }
-        }
         // Native UI input, independently edge-triggered for each controller/key chord.
         let key = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
         let ctrl=key(0x11); let shift=key(0x10); let alt=key(0x12); let win=key(0x5b)||key(0x5c);
@@ -652,20 +532,21 @@ fn ui(rx: Receiver<(u32, u32)>) {
             key(0x75),key(0x26),key(0x28),key(0x25),key(0x27),key(0x0d),key(0x09),ctrl&&shift&&alt&&!win&&key(0x77),key(0x1b),key(0x08)];
         let pressed = |i: usize| focused && keys[i] && !prev_keys[i];
         let b = pad.buttons();
+        let guide_available = pad.guide_available || crate::sony_input::latest().is_some();
         use crate::settings as cfg;
         let pad_down = |mask: u16| focused && cfg::controller_edge(mask,b,prev_pad);
-        let pad_binding=cfg::effective_controller(prefs.controller,pad.guide_available);
+        let pad_binding=cfg::effective_controller(prefs.controller,guide_available);
         let controller_pressed=pad_down(pad_binding);
         let mods=(if ctrl{cfg::CTRL}else{0})|(if shift{cfg::SHIFT}else{0})|(if alt{cfg::ALT}else{0});
         let shortcut_held=cfg::shortcut_held(prefs.shortcut,mods,win,key);
         let keyboard_pressed=focused&&shortcut_held&&!prev_shortcut;
         let settings_key_held=cfg::shortcut_held(prefs.settings_key,mods,win,key);
         let settings_pressed=focused&&settings_key_held&&!prev_settings_key;
-        let settings_pad=cfg::settings_pad_available(prefs.settings_pad,pad.guide_available);
+        let settings_pad=cfg::settings_pad_available(prefs.settings_pad,guide_available);
         let settings_pad_pressed=pad_down(settings_pad);
         let achievements_held=cfg::shortcut_held(prefs.achievements_key,mods,win,key);
         let achievements_pressed=focused&&achievements_held&&!prev_achievements_key;
-        let achievements_pad_pressed=pad_down(cfg::settings_pad_available(prefs.achievements_pad,pad.guide_available));
+        let achievements_pad_pressed=pad_down(cfg::settings_pad_available(prefs.achievements_pad,guide_available));
         let mut preview_requested=false;
         // A settings row to apply: (page, row, direction). Theme rows act on files, so they
         // are applied here instead of in Preferences::change_page.
@@ -677,7 +558,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
         } else {None};
         // Show the action glyph corresponding to the most recent real UI input.
         let clicked_hint=controller_hint;
-        let pad_edge=(0..4).any(|i|b[i]&!prev_pad[i]&cfg::DIGITAL!=0);
+        let pad_edge=(0..b.len()).any(|i|b[i]&!prev_pad[i]&cfg::DIGITAL!=0);
         let next_hint=if focused && pad_edge {true} else if focused&&(keyboard_pressed||settings_pressed||achievements_pressed||mouse!=0||(0..keys.len()).any(|i|pressed(i))){false}else{controller_hint};
         if next_hint!=controller_hint {controller_hint=next_hint;list_dirty=true;}
         if let Some((start,mut c))=pad_capture {
@@ -749,7 +630,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 } else if pressed(11)||pressed(12)||pressed(13)||pad_down(0x4)||pad_down(0x8)||pad_down(0x1000) {
                     let left=pressed(11)||pad_down(0x4);
                     if settings_page==cfg::ROOT {
-                        if !left && settings_row<4 {settings_page=settings_row+1;settings_row=0;}
+                        if !left && settings_row<cfg::page_rows(cfg::ROOT) {settings_page=settings_row+1;settings_row=0;}
                     } else if settings_page==1&&(settings_row<6&&settings_row%2==0) {
                         if pressed(13)||pad_down(0x1000){capture_settings=settings_row/2;pad_capture=Some((Instant::now(),cfg::PadCapture::default()));capture_error=false;}
                     } else if settings_page==1&&(settings_row<6&&settings_row%2==1) {
@@ -812,10 +693,11 @@ fn ui(rx: Receiver<(u32, u32)>) {
         prev_keys = keys;
         prev_pad = b;
 
-        // Restore the Preview 1 ordering: present the drawer before native pause.
+        // Present the drawer before activating the input gate.
         // Release any previous closing gate before starting the new transaction.
         if list_open && !was_open {
             input_lock::set(std::ptr::null_mut());
+            input_lock::poll_sdl();
             release_deadline=None;
         }
         // list
@@ -851,22 +733,18 @@ fn ui(rx: Receiver<(u32, u32)>) {
             }
         }
 
-        // Same ordering as Preview 1: successful presentation -> request native
-        // pause with all host input paths open -> activate gate below. No retry
-        // of Escape on an ambiguous result (could accidentally resume the game).
+        // Successful presentation activates the input gate only.
+        // Never synthesize Escape or modify the game pause state.
         if list_open && !was_open && game_focused(game) && rect.is_some() {
-            log(&format!("pause: open transaction; preference={} gate_installed={}",prefs.pause,input_lock::installed()));
-            owned_pause=if prefs.pause {request_native_pause(game)} else {None};
+            input_lock::set(game);
+            log(&format!("live overlay: open; gate_installed={}; no automatic pause",input_lock::installed()));
             was_open=true;
             if !game_focused(game){list_open=false;}
         }
         if !list_open && was_open {
             capture=None;pad_capture=None;capture_error=false;settings_open=false;theme_folder_error=false;
-            // Let the host see the entire native resume transaction, not just
-            // Escape keydown. Only resume a pause confirmed to belong to us.
-            input_lock::set(std::ptr::null_mut());
-            log(&format!("pause: close transaction; owned={}",owned_pause.is_some()));
-            if let Some(owned)=owned_pause.take(){release_native_pause(game,owned);}
+            // Keep the gate active until the closing buttons are released.
+            log("live overlay: close; waiting for input release");
             release_deadline=if game_focused(game)&&rect.is_some(){Some(Instant::now()+Duration::from_secs(2))}else{None};
             was_open=false;
         }

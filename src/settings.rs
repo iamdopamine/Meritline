@@ -1,9 +1,10 @@
-//! Per-user settings in HKCU; no config files. V5 preserves earlier values for rollback.
+//! Per-user settings in HKCU; no config files. V6 preserves earlier values for rollback.
 use crate::win::{wide, HANDLE};
 use std::ffi::c_void;
 const HKCU: HANDLE = -2147483647isize as HANDLE;
 const PATH: &str = "Software\\Meritline";
-const VALUE: &str = "PreferencesV5";
+const VALUE: &str = "PreferencesV6";
+const V5_VALUE: &str = "PreferencesV5";
 const V4_VALUE: &str = "PreferencesV4";
 const V3_VALUE: &str = "PreferencesV3";
 const V2_VALUE: &str = "PreferencesV2";
@@ -65,15 +66,15 @@ pub fn controller_name(mask:u16)->String {
     if mask==0 {return tr("Disabled","Desativado").into();}
     [(GUIDE,"Xbox Guide"),(0x100,"LB"),(0x200,"RB"),(0x10,"Menu"),(0x20,"View"),(0x40,"LS"),(0x80,"RS"),(1,"D-Pad ↑"),(2,"D-Pad ↓"),(4,"D-Pad ←"),(8,"D-Pad →"),(0x1000,"A"),(0x2000,"B"),(0x4000,"X"),(0x8000,"Y")].into_iter().filter_map(|(bit,name)|(mask&bit!=0).then_some(name)).collect::<Vec<_>>().join(" + ")
 }
-pub fn controller_edge(mask:u16,now:[u16;4],prev:[u16;4])->bool {
-    mask!=0 && (0..4).any(|i|now[i]&mask==mask && prev[i]&mask!=mask)
+pub fn controller_edge<const N:usize>(mask:u16,now:[u16;N],prev:[u16;N])->bool {
+    mask!=0 && (0..N).any(|i|now[i]&mask==mask && prev[i]&mask!=mask)
 }
 #[derive(Clone,Copy,Debug,Default)]
 pub struct PadCapture { armed:bool, device:Option<usize>, pub pending:u16 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PadResult { Wait, Save(u16), Invalid, Cancel }
 impl PadCapture {
-    pub fn sample(&mut self,buttons:[u16;4])->PadResult {
+    pub fn sample<const N:usize>(&mut self,buttons:[u16;N])->PadResult {
         let buttons=buttons.map(|v|v&DIGITAL);
         if !self.armed {self.armed=buttons.iter().all(|&v|v==0);return PadResult::Wait;}
         if let Some(i)=self.device {
@@ -95,7 +96,7 @@ pub struct Preferences { pub controller: u16, pub shortcut: usize, pub settings_
     /// Index into `DURATIONS`: how long notifications stay on screen.
     pub duration: usize }
 impl Default for Preferences {
-    fn default() -> Self { Self { controller:GUIDE, shortcut:DEFAULT_SHORTCUT, settings_pad:DEFAULT_SETTINGS_PAD, settings_key:DEFAULT_SETTINGS_KEY, achievements_pad:DEFAULT_ACHIEVEMENTS_PAD, achievements_key:DEFAULT_ACHIEVEMENTS_KEY, ps_prompts:false, pause:true, notifications:true, sound:true, volume:4, scale:5, opacity:4, right_side:false, corner:0, duration:DEFAULT_DURATION } }
+    fn default() -> Self { Self { controller:GUIDE, shortcut:DEFAULT_SHORTCUT, settings_pad:DEFAULT_SETTINGS_PAD, settings_key:DEFAULT_SETTINGS_KEY, achievements_pad:DEFAULT_ACHIEVEMENTS_PAD, achievements_key:DEFAULT_ACHIEVEMENTS_KEY, ps_prompts:false, pause:false, notifications:true, sound:true, volume:4, scale:5, opacity:4, right_side:false, corner:0, duration:DEFAULT_DURATION } }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Corner { TopRight, BottomRight, BottomLeft, TopLeft }
@@ -169,18 +170,30 @@ impl Preferences {
         p.achievements_key=(n&0xffff) as usize;p.achievements_pad=((n>>16)&0xffff) as u16;p.ps_prompts=n&(1<<32)!=0;
         p.shortcuts_valid().then_some(p)
     }
-    pub fn load()->Self {
+    // Preserve the wire format for rollback. Automatic pause is retired;
+    // ignore the old pause bit on every load.
+    fn read_current(value:&str)->Option<Self> {
         let mut data=[0u8;24];let mut size=24u32;
-        let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(VALUE).as_ptr(),0x8,std::ptr::null_mut(),data.as_mut_ptr().cast(),&mut size)};
-        if status==0&&size==24 {if let Some(p)=Self::unpack_v5(data){return p.with_layout(read_layout());}}
+        let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(value).as_ptr(),0x8,std::ptr::null_mut(),data.as_mut_ptr().cast(),&mut size)};
+        if status==0&&size==24 {Self::unpack_v5(data)} else {None}
+    }
+    fn without_legacy_auto_pause(mut self)->Self {self.pause=false;self}
+    fn migrate_pause_default(self)->Self {
+        let p=self.without_legacy_auto_pause().with_layout(read_layout());
+        let _=p.save();
+        p
+    }
+    pub fn load()->Self {
+        if let Some(p)=Self::read_current(VALUE){return p.without_legacy_auto_pause().with_layout(read_layout());}
+        if let Some(p)=Self::read_current(V5_VALUE){return p.migrate_pause_default();}
         let mut old=[0u8;16];let mut size=16u32;
         let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(V4_VALUE).as_ptr(),0x8,std::ptr::null_mut(),old.as_mut_ptr().cast(),&mut size)};
-        if status==0&&size==16 {if let Some(p)=Self::unpack_v4(old){return p.migrate_nav();}}
+        if status==0&&size==16 {if let Some(p)=Self::unpack_v4(old){return p.migrate_nav().migrate_pause_default();}}
         for value in [V3_VALUE,V2_VALUE,LEGACY_VALUE] {
             let mut n=0u64; let expected=if value==V3_VALUE{8}else{4}; let mut bytes=expected;
             let flags=if value==V3_VALUE{0x40}else{0x10};
             let status=unsafe {RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(value).as_ptr(),flags,std::ptr::null_mut(),(&mut n as *mut u64).cast(),&mut bytes)};
-            if status==0 && bytes==expected {if let Some(p)=Self::unpack(n){return p.migrate_nav().with_layout(read_layout());}}
+            if status==0 && bytes==expected {if let Some(p)=Self::unpack(n){return p.migrate_nav().migrate_pause_default();}}
         }
         Self::default().with_layout(read_layout())
     }
@@ -199,7 +212,7 @@ impl Preferences {
         let mut key=std::ptr::null_mut();
         unsafe {
             if RegCreateKeyExW(HKCU,wide(PATH).as_ptr(),0,std::ptr::null_mut(),0,2,std::ptr::null(),&mut key,std::ptr::null_mut())!=0 {return false;}
-            let n=self.pack_v5(); let mut ok=RegSetValueExW(key,wide(VALUE).as_ptr(),0,3,n.as_ptr(),24)==0;
+            let n=self.without_legacy_auto_pause().pack_v5(); let mut ok=RegSetValueExW(key,wide(VALUE).as_ptr(),0,3,n.as_ptr(),24)==0;
             let layout=self.pack_layout().to_le_bytes();
             ok&=RegSetValueExW(key,wide(LAYOUT_VALUE).as_ptr(),0,3,layout.as_ptr(),8)==0;
             RegCloseKey(key); ok
@@ -213,7 +226,7 @@ impl Preferences {
         match (tab,row) {
             (0,0)=>{}, // controller capture is explicit
             (0,1)=>{}, // capture is an explicit action, not a selector
-            (1,0)=>self.pause=!self.pause,(1,1)=>self.notifications=!self.notifications,(1,2)=>self.sound=!self.sound,(1,3)=>self.volume=step(self.volume,4),
+            (1,0)=>self.pause=false,(1,1)=>self.notifications=!self.notifications,(1,2)=>self.sound=!self.sound,(1,3)=>self.volume=step(self.volume,4),
             (2,0)=>self.scale=step(self.scale,5),(2,1)=>self.opacity=step(self.opacity,4),
             (_,r) if r==rows(tab)-1=>*self=Self::default(), _=>{}
         }
@@ -249,7 +262,7 @@ pub fn save_theme(name:Option<&str>)->bool {
 }
 pub fn rows(tab:usize)->usize {match tab {0=>3,1=>5,_=>3}}
 pub fn tr(en:&'static str,_br:&'static str)->&'static str {crate::locale::interface(en)}
-// Hierarchical menu. Root = 0; categories = 1..=4.
+// Hierarchical menu. Root = 0; categories = 1..=3. Page 4 is legacy only.
 pub const ROOT:usize=0;
 pub const ROW_Y:f32=122.0;
 pub const ROW_H:f32=68.0;
@@ -266,7 +279,7 @@ pub fn row_at(page:usize,y:f32)->Option<usize> {
     (0..page_rows(page)).find(|&r| (row_top(page,r)..row_top(page,r)+row_height(page,r)).contains(&y))
 }
 pub fn rows_end(page:usize)->f32 {let n=page_rows(page);if n==0{row_y(page)}else{row_top(page,n-1)+row_height(page,n-1)}}
-pub fn page_rows(page:usize)->usize {match page {0=>4,1=>9,2=>7,3=>6,4=>2,_=>0}}
+pub fn page_rows(page:usize)->usize {match page {0=>3,1=>9,2=>7,3=>6,4=>2,_=>0}}
 /// Rows whose values are words, not short numbers: they get a wider value box.
 pub fn wide_value(page:usize,row:usize)->bool {matches!((page,row),(2,4)|(3,2)|(3,3))}
 pub const VALUE_W:f32=55.0;
@@ -292,7 +305,7 @@ impl Preferences {
             (2,5)=>self.duration=(self.duration as i32+dir).clamp(0,DURATIONS.len() as i32-1) as usize,
             (3,2)=>self.right_side = !self.right_side,
             (3,5)=>{self.scale=5;self.opacity=4;self.right_side=false;},
-            (4,1)=>self.pause=true,
+            (4,1)=>self.pause=Self::default().pause,
             (2,0..=2)=>self.change(1,row+1,dir),
             (3,0..=1)=>self.change(2,row,dir),
             (4,0)=>self.change(1,0,dir),
@@ -304,7 +317,7 @@ impl Preferences {
     #[test] fn roundtrip(){let mut p=Preferences::default(); for i in 0..5 {p.shortcut=LEGACY[i];p.volume=i;p.opacity=i;assert_eq!(Preferences::unpack(p.pack()),Some(p));}assert!(Preferences::unpack(0).is_none());}
     #[test] fn legacy(){let n=0x4d010000u64|15|(1<<4)|(4<<7)|(5<<10)|(4<<13);let p=Preferences::unpack(n).unwrap();assert_eq!(p.shortcut,CTRL|0x7b);assert_eq!(p.scale,5);assert!(p.pause);}
     #[test] fn shortcuts(){assert!(valid_shortcut(CTRL|0x7b));assert!(valid_shortcut(0x78));assert!(valid_shortcut(CTRL|SHIFT|0x4b));assert!(!valid_shortcut(ALT|0x73));assert!(!valid_shortcut(CTRL|SHIFT|ALT|0x77));assert!(!valid_shortcut(0x75));assert_eq!(shortcut_name(CTRL|0x7b),"Ctrl + F12");assert!(shortcut_held(CTRL|0x7b,CTRL,false,|k|k==0x7b));}
-    #[test] fn hierarchical_mapping(){let mut p=Preferences::default();p.change_page(1,1,1);assert_eq!(p.shortcut,DEFAULT_SHORTCUT);p.change_page(2,0,1);assert!(!p.notifications);p.change_page(4,0,1);assert!(!p.pause);let old=p;p.change_page(0,4,1);p.change_page(2,3,1);assert_eq!(p,old);assert_eq!(page_rows(0),4);assert_eq!(page_rows(2),7);assert_eq!(page_rows(3),6);}
+    #[test] fn hierarchical_mapping(){let mut p=Preferences::default();p.change_page(1,1,1);assert_eq!(p.shortcut,DEFAULT_SHORTCUT);p.change_page(2,0,1);assert!(!p.notifications);assert!(!p.pause);p.change_page(4,0,1);assert!(!p.pause);p.change_page(4,1,1);assert!(!p.pause);let old=p;p.change_page(0,4,1);p.change_page(2,3,1);assert_eq!(p,old);assert_eq!(page_rows(0),3);assert_eq!(page_rows(2),7);assert_eq!(page_rows(3),6);}
     #[test] fn controller_capture() {let mut c=PadCapture::default();assert_eq!(c.sample([0x1000,0,0,0]),PadResult::Wait);c.sample([0;4]);c.sample([0x100,0x200,0,0]);c.sample([0x300,0,0,0]);assert_eq!(c.sample([0;4]),PadResult::Save(0x300));assert!(!controller_edge(0x300,[0x100,0x200,0,0],[0;4]));assert!(!controller_edge(0,[0;4],[0;4]));assert_eq!(effective_controller(GUIDE,false),0);assert_eq!(effective_controller(0,false),0);}
     #[test] fn v2_migration_and_v3(){let legacy=0x4e000000u64|1|2|4|8|(4<<4)|(5<<7)|(4<<10)|((DEFAULT_SHORTCUT as u64)<<13);let mut p=Preferences::unpack(legacy).unwrap();assert_eq!(p.controller,GUIDE);assert_eq!(Preferences::unpack(legacy&!1).unwrap().controller,0);p.controller=0x300;assert_eq!(Preferences::unpack(p.pack()),Some(p));}
     #[test] fn nav_bindings(){let mut p=Preferences::default();assert!(p.shortcuts_valid());p.settings_key=CTRL|0x7b;p.settings_pad=0x4000;p.ps_prompts=true;assert_eq!(Preferences::unpack_v5(p.pack_v5()),Some(p));p.shortcut=p.settings_key;assert!(!p.shortcuts_valid());p.shortcut=DEFAULT_SHORTCUT;p.settings_pad=GUIDE;assert!(!p.shortcuts_valid());p.settings_pad=0x300;assert!(!p.shortcuts_valid());p.settings_pad=0x200;p.controller=0;assert!(p.shortcuts_valid());}
@@ -335,5 +348,23 @@ impl Preferences {
         let old=p;p.change_page(2,3,1);p.change_page(3,THEME_ROW,1);p.change_page(3,FOLDER_ROW,1);assert_eq!(p,old);
         assert_eq!((click_dir(2,0,240.0),click_dir(2,0,300.0),click_dir(3,THEME_ROW,170.0),click_dir(3,THEME_ROW,260.0)),(-1,1,-1,1));
     }
+    #[test] fn automatic_pause_is_retired_after_upgrade(){
+        let mut old=Preferences::default();old.pause=true;old.ps_prompts=true;old.volume=2;old.right_side=true;old.duration=4;old.corner=2;
+        let migrated=old.without_legacy_auto_pause();
+        assert_eq!(migrated,Preferences{pause:false,..old});
+        assert!(!Preferences::default().pause);
+        let mut retired=migrated;retired.change_page(4,0,1);assert!(!retired.pause);
+        assert!(!Preferences::unpack_v5(retired.pack_v5()).unwrap().pause);
+        retired.change_page(4,1,1);assert!(!retired.pause);
+        assert_eq!(page_rows(ROOT),3);
+        assert_eq!(row_at(ROOT,row_top(ROOT,3)+1.0),None);
+    }
     #[test] fn bounds_and_reset(){let mut p=Preferences::default();p.change(2,0,1);assert_eq!(p.scale,5);p.change(1,4,1);assert_eq!(p,Preferences::default());}
+}
+
+#[cfg(test)]
+#[test]
+fn native_controller_has_an_independent_slot() {
+    assert!(controller_edge(GUIDE,[0,0,0,0,GUIDE],[0;5]));
+    assert!(!controller_edge(0x300,[0x100,0,0,0,0x200],[0;5]));
 }

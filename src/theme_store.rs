@@ -143,9 +143,10 @@ impl Themes {
     /// Selects the theme `delta` places away in that list, wrapping around.
     pub fn step(&mut self, delta: i32) {
         let names = available(&self.data);
-        let (at, count) = self.position();
-        let next = (at as i32 + delta).rem_euclid(count as i32) as usize;
-        self.select(next.checked_sub(1).map(|i| names[i].clone()));
+        // Use one snapshot: a theme file may be added or removed during navigation.
+        let at = self.name.as_deref().and_then(|n| names.iter().position(|x| x.eq_ignore_ascii_case(n))).map_or(0, |i| i + 1);
+        let next = (at as i32 + delta).rem_euclid(names.len() as i32 + 1) as usize;
+        self.select(next.checked_sub(1).and_then(|i| names.get(i).cloned()));
     }
 
     /// Selects a theme file by name, or the built-in theme with `None`.
@@ -156,25 +157,24 @@ impl Themes {
 
 }
 
-/// The shipped theme files, as (file name without .ini, text). Dusk is not here: it is built in.
+/// The shipped theme files, as (file name without .ini, text). Classic is not here: it is built in.
 /// Each file has every key with its comment, so it is also a starting point for a new theme.
 pub const SHIPPED: [(&str, &str); 2] = [
-    ("classic", include_str!("../themes/classic.ini")),
+    ("dusk", include_str!("../themes/dusk.ini")),
     ("midnight", include_str!("../themes/midnight.ini")),
 ];
 
-/// Makes the themes folder ready to open: creates it, and if it has no theme files, writes the
-/// shipped theme files into it. Never writes over a file. Returns the folder.
+/// Creates the themes folder and adds missing shipped presets.
+/// Never overwrites an existing file. Returns the folder.
 pub fn prepare_folder(data: &Path) -> io::Result<PathBuf> {
     let dir = folder(data);
     std::fs::create_dir_all(&dir)?;
-    if theme_files(data).is_empty() {
-        for (name, text) in SHIPPED {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{name}.{EXTENSION}"))) {
-                Ok(mut f) => f.write_all(text.as_bytes())?,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
+    for (name, text) in SHIPPED {
+        if find(data, name).is_some() { continue; }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{name}.{EXTENSION}"))) {
+            Ok(mut f) => f.write_all(text.as_bytes())?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(dir)
@@ -204,18 +204,18 @@ mod tests {
         let tmp = TempDir::new("prepare");
         let data = &tmp.0.join("new");
         assert_eq!(prepare_folder(data).unwrap(), folder(data));
-        assert_eq!(available(data), ["classic", "midnight"]);
+        assert_eq!(available(data), ["dusk", "midnight"]);
         for (name, text) in SHIPPED {
             let parsed = Theme::parse(&read(&folder(data).join(format!("{name}.ini"))).unwrap());
             assert!(parsed.warnings.is_empty() && parsed.missing.is_empty(), "{name}");
             assert_eq!(parsed.theme, Theme::parse(text).theme);
         }
-        // A folder with a theme file is not changed, even after the user deletes a shipped file.
-        std::fs::write(folder(data).join("classic.ini"), "[theme]\nname = Mine\n").unwrap();
+        // Edited presets are preserved; a missing shipped preset is restored.
+        std::fs::write(folder(data).join("dusk.ini"), "[theme]\nname = Mine\n").unwrap();
         std::fs::remove_file(folder(data).join("midnight.ini")).unwrap();
         prepare_folder(data).unwrap();
-        assert_eq!(available(data), ["classic"]);
-        assert_eq!(read(&folder(data).join("classic.ini")).unwrap(), "[theme]\nname = Mine\n");
+        assert_eq!(available(data), ["dusk", "midnight"]);
+        assert_eq!(read(&folder(data).join("dusk.ini")).unwrap(), "[theme]\nname = Mine\n");
     }
 
     #[test]
@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(themes.position(), (0, 1));
 
         for name in ["dusk", "dusk-2"] {
-            std::fs::write(folder(data).join(format!("{name}.ini")), crate::theme::BUILTIN).unwrap();
+            std::fs::write(folder(data).join(format!("{name}.ini")), include_str!("../themes/dusk.ini")).unwrap();
         }
         std::fs::write(folder(data).join("Classic.INI"), include_str!("../themes/classic.ini")).unwrap();
         std::fs::write(folder(data).join("notes.txt"), "not a theme").unwrap();
