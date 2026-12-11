@@ -54,6 +54,7 @@ The v1.1 source is currently available on `main` (package version `1.1.0-preview
 - Smooth, subtle transitions.
 - Top navigation bar with trophy and settings icons.
 - Button prompts that reflect the configured navigation shortcuts.
+- Themes as plain-text files that you can edit and share.
 
 ### Native Settings
 
@@ -62,13 +63,15 @@ All preferences can be changed directly inside Meritline using a controller, key
 | Category | Options |
 |---|---|
 | Controls | Open/close shortcuts, Achievements and Settings navigation shortcuts, Xbox/PlayStation prompt style, optional controller opening shortcut. |
-| Notifications | Unlock alerts, sound, volume and test notification. |
-| Interface | Overlay scale and opacity. |
+| Notifications | Unlock alerts, sound, volume, position, duration and test notification. |
+| Interface | Overlay scale and opacity, panel side, theme and a shortcut to the themes folder. |
 | Gameplay | Automatic game pause. |
 
 Select a shortcut, press the desired supported key or controller button combination, and release it to save. Conflicting or reserved shortcuts are rejected. Preferences can be restored independently in each category without resetting achievements.
 
 Settings are stored automatically in the current user's Windows Registry (`HKEY_CURRENT_USER\Software\Meritline`). No `.ini`, `.json` or external configuration application is required.
+
+**Notification position** puts unlock notifications in one of the four corners of the game window. If the panel is open on the same side, the notification shows next to the panel. **Panel side** docks the panel to the left or right edge of the game window.
 
 ### Controller Integration
 
@@ -231,6 +234,89 @@ Achievement progress is stored locally, outside the runtime installation directo
 
 When switching between compatible runtime builds, preserve your existing saves and local achievement data and place the DLL inside the new runtime's `mods` folder. There is no need to start a new game.
 
+## Themes
+
+A theme sets the colors, gradients, fonts and corner radii of the panel, the settings pages and the unlock notification.
+Each theme is a plain-text `.ini` file, so you can share a theme as one file.
+
+Meritline includes three themes:
+
+| Theme | File | Description |
+|---|---|---|
+| Dusk | [`themes/dusk.ini`](themes/dusk.ini) | The default theme, built into the DLL. Purple-to-magenta gradient, pink accents, condensed uppercase headings and light selected rows. |
+| Classic | [`themes/classic.ini`](themes/classic.ini) | The dark gray and green look of Meritline before themes. |
+| Midnight | [`themes/midnight.ini`](themes/midnight.ini) | A console-style look: charcoal surfaces, white text and progress, rounded white selection and a rounded notification. |
+
+Dusk uses the Bahnschrift Condensed font for headings.
+If that font is not installed, Meritline uses Roboto Condensed or Liberation Sans Narrow, then Segoe UI.
+
+### Opening the Themes Folder
+
+Select **Settings → Interface → Open themes folder**.
+Meritline opens `%LOCALAPPDATA%\victory\Achievements\themes` in File Explorer.
+If the folder does not exist, Meritline creates it.
+If the folder contains no theme files, Meritline adds `classic.ini` and `midnight.ini` to it.
+Meritline does not overwrite a file.
+
+If the folder does not open, the row shows **Could not open the themes folder**, and `achievements.log` records the cause.
+Under Wine or Proton, the folder opens in the Wine file browser.
+
+### Importing a Theme
+
+1. Copy the theme file into the themes folder.
+2. In game, open **Settings → Interface → Theme**.
+3. Press Left or Right until the theme shows.
+
+**Theme** steps through the built-in Dusk theme, then each file in the `themes` folder in name order.
+Meritline saves the selection with the other preferences.
+**Restore defaults** on the Interface page selects the built-in theme again.
+
+### Editing a Theme
+
+To start a new theme, copy `classic.ini` or `midnight.ini` in the themes folder to a new file name, then select the new file.
+Edit the active theme file and save it.
+Meritline reloads the file about 1 second later, while the game runs.
+
+A theme file does not need to contain all keys.
+Each key that is not in the file keeps its value from the built-in theme:
+
+```ini
+[theme]
+name = Blue Dusk
+
+[panel]
+accent = #3a7bd5
+```
+
+Meritline ignores unknown keys and values that are not valid.
+For each one, it writes a warning with the line number to `%LOCALAPPDATA%\victory\Achievements\achievements.log`.
+
+All keys, each with a comment, are in [`themes/dusk.ini`](themes/dusk.ini).
+The `classic.ini` and `midnight.ini` files that Meritline adds to the themes folder also contain all keys and comments.
+The values use these formats:
+
+| Value | Format |
+|---|---|
+| Color | `#RRGGBB`, or `#RRGGBBAA` where `AA` is the opacity (`ff` is solid). `#RGB` and `#RGBA` also work. `none` hides the element. |
+| `background`, `selection` | One color, or two colors separated by a comma for a gradient. |
+| `gradient_angle`, `selection_angle` | Degrees, as in CSS: `0` is bottom to top, `90` is left to right, `180` is top to bottom. |
+| Font `face` | Up to 4 font names, separated by commas. Meritline uses the first installed font. If none is installed, Meritline uses the first installed font of Segoe UI, Noto Sans, Selawik, Open Sans, Arial, Liberation Sans and DejaVu Sans. Wine and Proton do not include Segoe UI, and Proton replaces it with Times New Roman. Meritline reads the name in the font file, so it skips that replacement. |
+| Font `weight`, `scale`, `uppercase` | `100` to `900` (`400` is regular, `700` is bold), a size multiplier from `0.5` to `2`, and `yes` or `no`. |
+| Radius | Pixels at 1080p, from `0` to `64`. A `selection_radius` of half the row height or more gives a pill shape. |
+
+A comment starts with `#` or `;` at the start of a line, or with `;` after a value.
+Meritline does not read theme files that are larger than 64 KiB.
+
+### Previewing a Theme Outside the Game
+
+If you build from source, the `render` example draws the panel pages, the settings pages and the notification as BMP files:
+
+```powershell
+cargo run --locked --target x86_64-pc-windows-msvc --example render -- "$env:TEMP\meritline-preview" themes\classic.ini
+```
+
+Without a theme file, the example uses the built-in theme.
+
 ## Compatibility
 
 Meritline is designed for compatible Windows x64 runtimes with native plugin-loading support.
@@ -270,6 +356,7 @@ Achievement progress and preferences are stored locally. Meritline does not requ
 - [x] Integrated settings menu and two-tab navigation
 - [x] Xbox, PlayStation-style and keyboard button prompts
 - [x] Notification preview and interface customization
+- [x] Theme files
 - [x] Unified game-language interface and achievement localization
 - [x] Experimental automatic game pause
 - [ ] Reliable game input isolation across supported runtimes

@@ -7,7 +7,7 @@ pub type HANDLE = *mut c_void;
 pub struct MODULEINFO { pub base: HANDLE, pub size: u32, pub entry: HANDLE }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RECT { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -80,6 +80,8 @@ extern "system" {
     pub fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32,
         charset: u32, outp: u32, clipp: u32, quality: u32, pitch: u32, face: *const u16) -> HANDLE;
     pub fn SetTextColor(dc: HANDLE, c: u32) -> u32;
+    pub fn GetTextFaceW(dc: HANDLE, c: i32, name: *mut u16) -> i32;
+    pub fn GetFontData(dc: HANDLE, table: u32, offset: u32, buf: *mut c_void, size: u32) -> u32;
     pub fn SetBkMode(dc: HANDLE, m: i32) -> i32;
     pub fn GdiFlush() -> i32;
 }
@@ -101,6 +103,10 @@ extern "system" {
 #[link(name = "winmm")]
 extern "system" {
     pub fn PlaySoundW(s: *const u16, m: HANDLE, flags: u32) -> i32;
+}
+#[link(name = "shell32")]
+extern "system" {
+    pub fn ShellExecuteW(w: HANDLE, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> HANDLE;
 }
 
 pub fn wide(s: &str) -> Vec<u16> {

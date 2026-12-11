@@ -1,10 +1,77 @@
-//! Xbox-style toast and the achievements list, drawn into a 32-bit DIB: shapes in Rust
-//! (antialiased), text with GDI, then the alpha mask is applied (premultiplied for UpdateLayeredWindow).
+//! Xbox-style toast, the achievements list and the settings pages, drawn into a 32-bit DIB:
+//! shapes in Rust (antialiased), text with GDI, then the alpha mask is applied (premultiplied
+//! for UpdateLayeredWindow). Colors, gradients, fonts and corner radii come from the active
+//! theme (see theme.rs).
 use crate::data::LIST;
 use crate::icons::Icon;
 use crate::state::Progress;
+use crate::theme::{Color, Fill, Font, Panel, Theme};
 use crate::win::*;
 use std::ffi::c_void;
+
+/// Sans-serif faces to use when none of a font's faces is installed. Wine and Proton have no
+/// Segoe UI; Linux systems usually have one of the others, and Proton has Arial. Wine names its
+/// Arial "Liberation Sans", so both names are here.
+const FALLBACK_FACES: [&str; 7] = ["Segoe UI", "Noto Sans", "Selawik", "Open Sans", "Arial", "Liberation Sans", "DejaVu Sans"];
+
+/// Whether the font selected into `dc` is `face`, and a name of the font GDI selected.
+/// GDI substitutes missing faces silently, and Wine hides some substitutions: for a face that a
+/// FontSubstitutes or Wine Replacements entry maps to another font, GetTextFaceW returns the
+/// face that was asked for, and for a Replacements entry the font's family name is the face that
+/// was asked for too. Proton maps "Segoe UI" to Times New Roman this way. The names in the font
+/// file itself are the truth; GetTextFaceW is used only for fonts without a name table.
+unsafe fn selected_face_is(dc: HANDLE, face: &str) -> (bool, String) {
+    if let Some(names) = file_names(dc) {
+        return (names_match(face, &names), names[0].clone());
+    }
+    let mut got = [0u16; 64];
+    let n = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr()).clamp(0, got.len() as i32) as usize;
+    let reported = String::from_utf16_lossy(&got[..n]).trim_end_matches('\0').to_owned();
+    (reported.eq_ignore_ascii_case(face), reported)
+}
+
+/// Whether `face` names the font that has these names: one of them, a longer form of one of them
+/// ("Bahnschrift Condensed" is a named instance of the font "Bahnschrift"), or a shorter form
+/// ("Segoe UI" for the font "Segoe UI Semibold").
+fn names_match(face: &str, names: &[String]) -> bool {
+    let face = face.to_lowercase();
+    names.iter().map(|n| n.to_lowercase()).any(|n| n == face || face.starts_with(&format!("{n} ")) || n.starts_with(&format!("{face} ")))
+}
+
+/// The names that the selected font's file gives itself, in every language: the family, full,
+/// typographic family and WWS family names (IDs 1, 4, 16 and 21 of the OpenType name table).
+/// `None` for a font without a name table.
+unsafe fn file_names(dc: HANDLE) -> Option<Vec<String>> {
+    const GDI_ERROR: u32 = u32::MAX;
+    let tag = u32::from_le_bytes(*b"name");
+    let size = GetFontData(dc, tag, 0, std::ptr::null_mut(), 0);
+    if size == GDI_ERROR || !(6..=1 << 20).contains(&size) { return None; }
+    let mut table = vec![0u8; size as usize];
+    if GetFontData(dc, tag, 0, table.as_mut_ptr().cast(), size) != size { return None; }
+    let u16_at = |at: usize| table.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let (count, strings) = (u16_at(2)?, u16_at(4)?);
+    let mut names: Vec<String> = Vec::new();
+    for record in (0..count).map(|i| 6 + 12 * i) {
+        let (Some(platform), Some(id), Some(len), Some(offset)) = (u16_at(record), u16_at(record + 6), u16_at(record + 8), u16_at(record + 10)) else { break };
+        if !matches!(id, 1 | 4 | 16 | 21) { continue; }
+        let Some(bytes) = table.get(strings + offset..strings + offset + len) else { continue };
+        let name = match platform {
+            // Unicode and Windows names are UTF-16, big-endian; Macintosh names are 8-bit.
+            0 | 3 => String::from_utf16_lossy(&bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)).collect::<Vec<_>>()),
+            1 => bytes.iter().map(|&b| b as char).collect(),
+            _ => continue,
+        };
+        if !name.is_empty() && !names.contains(&name) { names.push(name); }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+thread_local! {
+    /// Whether each face that was tried is installed, so that each face is checked once.
+    static FACES: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    /// Set once the "no listed face is installed" line is in the log.
+    static FALLBACK_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub struct Canvas {
     pub dc: HANDLE,
@@ -16,17 +83,32 @@ pub struct Canvas {
     mask: Vec<u8>,
 }
 
-pub type Rgb = (u8, u8, u8);
-const GREEN: Rgb = (0x16, 0x85, 0x2e);
-const GREEN_LIGHT: Rgb = (0x86, 0xe0, 0x62);
-const PANEL: Rgb = (0x17, 0x1a, 0x1e);
-const CARD: Rgb = (0x24, 0x28, 0x2c);
-const WHITE: Rgb = (0xff, 0xff, 0xff);
-const GREY: Rgb = (0xb5, 0xba, 0xc2);
-const DARK_GREY: Rgb = (0x43, 0x49, 0x4f);
-const BORDER: Rgb = (0x40, 0x46, 0x4b);
-const EARNED: Rgb = (0x21, 0x30, 0x26);
-const EARNED_EDGE: Rgb = (0x42, 0x65, 0x42);
+/// A GDI font selected into the canvas; restores the previous font when dropped.
+struct Selected {
+    dc: HANDLE,
+    font: HANDLE,
+    old: HANDLE,
+}
+
+impl Drop for Selected {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.font);
+        }
+    }
+}
+
+/// Coverage of a rounded rectangle, for `paint`.
+fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> impl Fn(f32, f32) -> f32 {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    move |px, py| {
+        let qx = (px - (x + w / 2.0)).abs() - (w / 2.0 - r);
+        let qy = (py - (y + h / 2.0)).abs() - (h / 2.0 - r);
+        let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+        0.5 - d
+    }
+}
 
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Option<Canvas> {
@@ -63,8 +145,9 @@ impl Canvas {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) }
     }
 
-    /// Paints with coverage `cov(x, y)` in 0..=1 (centre of pixel), colour `c`, opacity `a`.
-    fn paint(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgb, a: u8, cov: impl Fn(f32, f32) -> f32) {
+    /// Paints coverage `cov(x, y)` in 0..=1 (centre of pixel) with `color(x, y)`, composited
+    /// over what is there (source-over): the color's alpha decides how much shows through.
+    fn paint(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: impl Fn(f32, f32) -> Color, cov: impl Fn(f32, f32) -> f32) {
         let (w, h) = (self.w, self.h);
         let xs = (x0.floor() as i32).max(0);
         let xe = (x1.ceil() as i32).min(w);
@@ -72,56 +155,75 @@ impl Canvas {
         let ye = (y1.ceil() as i32).min(h);
         for y in ys..ye {
             for x in xs..xe {
-                let k = cov(x as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0);
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let k = cov(fx, fy).clamp(0.0, 1.0);
                 if k <= 0.0 {
+                    continue;
+                }
+                let c = color(fx, fy);
+                let s = k * c.a as f32 / 255.0;
+                if s <= 0.0 {
                     continue;
                 }
                 let i = (y * w + x) as usize;
                 let p = self.px()[i];
-                let mix = |old: u32, new: u8| (old as f32 + (new as f32 - old as f32) * k) as u32;
-                let r = mix((p >> 16) & 255, c.0);
-                let g = mix((p >> 8) & 255, c.1);
-                let b = mix(p & 255, c.2);
+                let under = self.mask[i] as f32 / 255.0;
+                let out = s + under * (1.0 - s);
+                let (new, old) = (s / out, under * (1.0 - s) / out);
+                let mix = |o: u32, n: u8| ((n as f32 * new + o as f32 * old + 0.5) as u32).min(255);
+                let r = mix((p >> 16) & 255, c.r);
+                let g = mix((p >> 8) & 255, c.g);
+                let b = mix(p & 255, c.b);
                 self.px()[i] = (r << 16) | (g << 8) | b;
-                let m = &mut self.mask[i];
-                *m = (*m as f32 + (a as f32 - *m as f32).max(0.0) * k) as u8;
+                self.mask[i] = (out * 255.0 + 0.5) as u8;
             }
         }
     }
 
-    pub fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, a: u8) {
-        let r = r.min(w / 2.0).min(h / 2.0);
-        self.paint(x, y, x + w, y + h, c, a, |px, py| {
-            let qx = (px - (x + w / 2.0)).abs() - (w / 2.0 - r);
-            let qy = (py - (y + h / 2.0)).abs() - (h / 2.0 - r);
-            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-            0.5 - d
-        });
+    pub fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+        self.paint(x, y, x + w, y + h, |_, _| c, rounded(x, y, w, h, r));
     }
 
-    pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgb, a: u8) {
-        self.paint(cx - r - 1.0, cy - r - 1.0, cx + r + 1.0, cy + r + 1.0, c, a, |px, py| {
+    /// A rounded rectangle filled with a solid color or a gradient laid over it.
+    pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, f: &Fill) {
+        self.paint(x, y, x + w, y + h, f.sampler(x, y, w, h), rounded(x, y, w, h, r));
+    }
+
+    fn disc(&mut self, cx: f32, cy: f32, r: f32, color: impl Fn(f32, f32) -> Color) {
+        self.paint(cx - r - 1.0, cy - r - 1.0, cx + r + 1.0, cy + r + 1.0, color, |px, py| {
             r + 0.5 - ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
         });
     }
 
+    pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
+        self.disc(cx, cy, r, |_, _| c);
+    }
+
+    /// A ring of outer radius `r`; the inside stays as it was.
+    pub fn ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: Color) {
+        let inner = r - width;
+        self.paint(cx - r - 1.0, cy - r - 1.0, cx + r + 1.0, cy + r + 1.0, |_, _| c, |px, py| {
+            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            (r + 0.5 - d).min(d - inner + 0.5)
+        });
+    }
+
     /// A trophy: cup with handles, stem and base, inside a circle of radius `r`.
-    pub fn trophy(&mut self, cx: f32, cy: f32, r: f32, fg: Rgb, bg: Rgb) {
+    pub fn trophy(&mut self, cx: f32, cy: f32, r: f32, fg: Color) {
         for side in [-1.0, 1.0] {
-            self.circle(cx + side * 0.36 * r, cy - 0.22 * r, 0.2 * r, fg, 255);
-            self.circle(cx + side * 0.36 * r, cy - 0.22 * r, 0.1 * r, bg, 255);
+            self.ring(cx + side * 0.36 * r, cy - 0.22 * r, 0.2 * r, 0.1 * r, fg);
         }
-        self.rrect(cx - 0.36 * r, cy - 0.5 * r, 0.72 * r, 0.62 * r, 0.3 * r, fg, 255);
-        self.rrect(cx - 0.36 * r, cy - 0.5 * r, 0.72 * r, 0.2 * r, 0.0, fg, 255);
-        self.rrect(cx - 0.07 * r, cy + 0.05 * r, 0.14 * r, 0.3 * r, 0.0, fg, 255);
-        self.rrect(cx - 0.3 * r, cy + 0.32 * r, 0.6 * r, 0.14 * r, 0.04 * r, fg, 255);
+        self.rrect(cx - 0.36 * r, cy - 0.5 * r, 0.72 * r, 0.62 * r, 0.3 * r, fg);
+        self.rrect(cx - 0.36 * r, cy - 0.5 * r, 0.72 * r, 0.2 * r, 0.0, fg);
+        self.rrect(cx - 0.07 * r, cy + 0.05 * r, 0.14 * r, 0.3 * r, 0.0, fg);
+        self.rrect(cx - 0.3 * r, cy + 0.32 * r, 0.6 * r, 0.14 * r, 0.04 * r, fg);
     }
 
     /// A check mark drawn as two thick strokes.
-    pub fn check(&mut self, cx: f32, cy: f32, r: f32, c: Rgb) {
+    pub fn check(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
         let t = 0.13 * r;
         let seg = |s: &mut Canvas, ax: f32, ay: f32, bx: f32, by: f32| {
-            s.paint(ax.min(bx) - t, ay.min(by) - t, ax.max(bx) + t, ay.max(by) + t, c, 255, |px, py| {
+            s.paint(ax.min(bx) - t, ay.min(by) - t, ax.max(bx) + t, ay.max(by) + t, |_, _| c, |px, py| {
                 let (dx, dy) = (bx - ax, by - ay);
                 let k = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
                 t + 0.5 - ((px - ax - k * dx).powi(2) + (py - ay - k * dy).powi(2)).sqrt()
@@ -131,8 +233,33 @@ impl Canvas {
         seg(self, cx - 0.12 * r, cy + 0.33 * r, cx + 0.48 * r, cy - 0.3 * r);
     }
 
-    /// An icon scaled into a `size` square with rounded corners (area-averaged); `dim` greys and darkens it.
-    pub fn image(&mut self, icon: &Icon, x: f32, y: f32, size: f32, r: f32, dim: bool) {
+    /// The outline of a rectangle, `t` wide, inside (x, y, w, h); the inside stays as it was.
+    pub fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, c: Color) {
+        self.rrect(x, y, w, t, 0.0, c);
+        self.rrect(x, y + h - t, w, t, 0.0, c);
+        self.rrect(x, y + t, t, h - 2.0 * t, 0.0, c);
+        self.rrect(x + w - t, y + t, t, h - 2.0 * t, 0.0, c);
+    }
+
+    /// A gear of eight teeth with a hole and a hub, `k` = size factor (radius about 11k).
+    pub fn gear(&mut self, cx: f32, cy: f32, k: f32, c: Color) {
+        let teeth: Vec<(f32, f32)> = (0..8).map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 8.0;
+            (cx + a.cos() * 8.0 * k, cy + a.sin() * 8.0 * k)
+        }).collect();
+        let r = 11.0 * k + 1.0;
+        self.paint(cx - r, cy - r, cx + r, cy + r, |_, _| c, |px, py| {
+            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let tooth = teeth.iter().map(|(tx, ty)| 2.5 * k + 0.5 - ((px - tx).powi(2) + (py - ty).powi(2)).sqrt()).fold(f32::MIN, f32::max);
+            let rim = tooth.max(8.7 * k + 0.5 - d).min(d - 6.0 * k + 0.5);
+            let hub = (3.5 * k + 0.5 - d).min(d - 2.0 * k + 0.5);
+            rim.max(hub)
+        });
+    }
+
+    /// An icon scaled into a `size` square with rounded corners (area-averaged); `tint` turns it
+    /// gray and multiplies it by the tint (for locked achievements).
+    pub fn image(&mut self, icon: &Icon, x: f32, y: f32, size: f32, r: f32, tint: Option<Color>) {
         if icon.w == 0 || icon.h == 0 || icon.w.checked_mul(icon.h) != Some(icon.px.len()) { return; }
         let n = size.round().max(1.0) as usize;
         let (x0, y0) = (x.round() as i32, y.round() as i32);
@@ -159,11 +286,11 @@ impl Canvas {
                 }
                 let cnt = ((sx1 - sx0) * (sy1 - sy0)) as f32;
                 let (mut b, mut g, mut rr) = (acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]);
-                if dim {
+                if let Some(t) = tint {
                     let l = 0.3 * rr + 0.59 * g + 0.11 * b;
-                    b = l * 0.60;
-                    g = l * 0.60;
-                    rr = l * 0.60;
+                    b = l * t.b as f32 / 255.0;
+                    g = l * t.g as f32 / 255.0;
+                    rr = l * t.r as f32 / 255.0;
                 }
                 let alpha = acc[3] / cnt / 255.0;
                 // rounded-square coverage
@@ -174,39 +301,121 @@ impl Canvas {
                 let k = (0.5 - d).clamp(0.0, 1.0) * alpha;
                 let (px, py) = (x0 + tx as i32, y0 + ty as i32);
                 if k > 0.0 && px >= 0 && py >= 0 && px < self.w && py < self.h {
-                    let col = (rr as u8, g as u8, b as u8);
+                    let col = Color { r: rr as u8, g: g as u8, b: b as u8, a: 255 };
                     let fx = px as f32;
                     let fy = py as f32;
-                    self.paint(fx, fy, fx + 1.0, fy + 1.0, col, 255, |_, _| k);
+                    self.paint(fx, fy, fx + 1.0, fy + 1.0, |_, _| col, |_, _| k);
                 }
             }
         }
     }
 
-    /// Text in a box; `fmt` is a DrawText format (DT_*). Text keeps the mask of what is under it.
-    pub fn text(&mut self, s: &str, x: f32, y: f32, w: f32, h: f32, size: f32, bold: bool, c: Rgb, fmt: u32) {
-        if s.is_empty() { return; }
+    /// Selects the first installed face of `font` (CJK text uses a CJK face) at `px` pixels,
+    /// then the first installed face of `FALLBACK_FACES`.
+    fn font(&mut self, s: &str, px: f32, font: &Font) -> Option<Selected> {
+        let cjk = s.chars().any(|ch| matches!(ch as u32, 0x3000..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af));
+        let wanted: Vec<&str> = if cjk {
+            use crate::locale::{self, Locale};
+            let lang = if s.chars().any(|ch| matches!(ch as u32, 0xac00..=0xd7af)) { Locale::Ko }
+                else if s.chars().any(|ch| matches!(ch as u32, 0x3040..=0x30ff)) { Locale::Ja }
+                else if matches!(locale::active(), Locale::ZhCn | Locale::ZhTw | Locale::Ja) { locale::active() }
+                else { locale::ui() };
+            match lang {
+                Locale::ZhCn => vec!["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC"],
+                Locale::ZhTw => vec!["Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC"],
+                Locale::Ja => vec!["Yu Gothic UI", "Meiryo", "MS Gothic", "Noto Sans CJK JP"],
+                Locale::Ko => vec!["Malgun Gothic", "Noto Sans CJK KR"],
+                _ => vec![],
+            }
+        } else {
+            font.faces().collect()
+        };
+        let mut faces: Vec<&str> = Vec::new();
+        for face in wanted.into_iter().chain(FALLBACK_FACES) {
+            if !faces.iter().any(|f| f.eq_ignore_ascii_case(face)) { faces.push(face); }
+        }
+        for (i, face) in faces.iter().enumerate() {
+            let last = i + 1 == faces.len();
+            let known = FACES.with(|f| f.borrow().get(*face).copied());
+            if !last && known == Some(false) { continue; }
+            unsafe {
+                let name = wide(face);
+                // FF_SWISS | VARIABLE_PITCH: if GDI must substitute, it picks a sans-serif face.
+                let f = CreateFontW(-(px.round() as i32), 0, 0, 0, font.weight as i32, 0, 0, 0, 1, 0, 0, 5, 0x22, name.as_ptr());
+                if f.is_null() { continue; }
+                let old = SelectObject(self.dc, f);
+                if old.is_null() || old as isize == -1 { DeleteObject(f); continue; }
+                let selected = Selected { dc: self.dc, font: f, old };
+                // Keep this face only if it is installed. The last face is kept whatever GDI gives.
+                if known == Some(true) { return Some(selected); }
+                let (installed, got) = if known.is_none() { selected_face_is(self.dc, face) } else { (false, String::new()) };
+                if known.is_none() {
+                    FACES.with(|f| f.borrow_mut().insert((*face).to_owned(), installed));
+                    if installed {
+                        if i > 0 { crate::runtime::log(&format!("font: using {face}")); }
+                    } else {
+                        crate::runtime::log(&format!("font: {face} is not installed (GDI substitutes {got})"));
+                    }
+                }
+                if installed || last {
+                    if !installed && !FALLBACK_LOGGED.replace(true) {
+                        crate::runtime::log("font: no listed face is installed; using what GDI substitutes");
+                    }
+                    return Some(selected);
+                }
+            }
+        }
+        None
+    }
+
+    /// Text in a box; `fmt` is a DrawText format (DT_*). Text keeps the mask of what is under it;
+    /// a translucent color is blended with what was there.
+    pub fn text(&mut self, s: &str, x: f32, y: f32, w: f32, h: f32, size: f32, font: &Font, c: Color, fmt: u32) {
+        if s.is_empty() || c.a == 0 { return; }
+        let s = if font.uppercase { s.to_uppercase() } else { s.to_owned() };
+        let Some(_font) = self.font(&s, size * font.scale, font) else { return };
+        let rect = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
+        let before = (c.a < 255).then(|| self.region(rect));
         unsafe {
-            let cjk = s.chars().any(|ch| matches!(ch as u32, 0x3000..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af));
-            let lang = if cjk {
-                if s.chars().any(|ch| matches!(ch as u32,0xac00..=0xd7af)) { crate::locale::Locale::Ko }
-                else if s.chars().any(|ch| matches!(ch as u32,0x3040..=0x30ff)) { crate::locale::Locale::Ja }
-                else if matches!(crate::locale::active(),crate::locale::Locale::ZhCn|crate::locale::Locale::ZhTw|crate::locale::Locale::Ja) { crate::locale::active() }
-                else { crate::locale::ui() }
-            } else { crate::locale::Locale::Unknown };
-            let face = wide(match lang { crate::locale::Locale::ZhCn=>"Microsoft YaHei UI", crate::locale::Locale::ZhTw=>"Microsoft JhengHei UI", crate::locale::Locale::Ja=>"Yu Gothic UI", crate::locale::Locale::Ko=>"Malgun Gothic", _=>"Segoe UI" });
-            let f = CreateFontW(-(size.round() as i32), 0, 0, 0, if bold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-            if f.is_null() { return; }
-            let old = SelectObject(self.dc, f);
-            if old.is_null() || old as isize == -1 { DeleteObject(f); return; }
-            SetTextColor(self.dc, (c.2 as u32) << 16 | (c.1 as u32) << 8 | c.0 as u32);
-            let mut r = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
-            let t = wide(s);
+            SetTextColor(self.dc, (c.b as u32) << 16 | (c.g as u32) << 8 | c.r as u32);
+            let mut r = rect;
+            let t = wide(&s);
             DrawTextW(self.dc, t.as_ptr(), (t.len()-1) as i32, &mut r, fmt | DT_NOPREFIX);
             GdiFlush(); // synchronize GDI writes before CPU pixel access
-            SelectObject(self.dc, old);
-            DeleteObject(f);
         }
+        if let Some(before) = before {
+            let a = c.a as u32;
+            for (i, old) in self.indices(rect).zip(before) {
+                let new = self.px()[i];
+                let mix = |sh: u32| ((((new >> sh) & 255) * a + ((old >> sh) & 255) * (255 - a) + 127) / 255) << sh;
+                self.px()[i] = mix(16) | mix(8) | mix(0);
+            }
+        }
+    }
+
+    /// Width of one line of text, in pixels.
+    pub fn measure(&mut self, s: &str, size: f32, font: &Font) -> f32 {
+        let s = if font.uppercase { s.to_uppercase() } else { s.to_owned() };
+        let Some(_font) = self.font(&s, size * font.scale, font) else { return 0.0 };
+        let mut r = RECT::default();
+        let t = wide(&s);
+        unsafe { DrawTextW(self.dc, t.as_ptr(), (t.len()-1) as i32, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX) };
+        (r.right - r.left) as f32
+    }
+
+    /// Pixel indices of `r`, clipped to the canvas, row by row.
+    fn indices(&self, r: RECT) -> impl Iterator<Item = usize> {
+        let w = self.w;
+        let (x0, x1) = (r.left.clamp(0, w), r.right.clamp(0, w));
+        let (y0, y1) = (r.top.clamp(0, self.h), r.bottom.clamp(0, self.h));
+        (y0..y1).flat_map(move |y| (x0..x1).map(move |x| (y * w + x) as usize))
+    }
+
+    fn region(&mut self, r: RECT) -> Vec<u32> {
+        unsafe { GdiFlush() };
+        let idx: Vec<usize> = self.indices(r).collect();
+        let px = self.px();
+        idx.into_iter().map(|i| px[i]).collect()
     }
 
     /// Premultiplies colours by the mask; call once, after all drawing.
@@ -261,6 +470,7 @@ pub const DT_CENTER: u32 = 0x1;
 pub const DT_RIGHT: u32 = 0x2;
 pub const DT_VCENTER: u32 = 0x4;
 pub const DT_SINGLELINE: u32 = 0x20;
+pub const DT_CALCRECT: u32 = 0x400;
 pub const DT_NOPREFIX: u32 = 0x800;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
 const LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
@@ -291,54 +501,75 @@ pub fn fit_scale(w: f32, h: f32, base_w: f32, base_h: f32) -> f32 {
         .min((h - 16.0).max(1.0) / base_h)
 }
 
-/// Compact toast, flat dark surface, original icon and no glow or decorative effects.
-pub fn toast(id: usize, icon: Option<&Icon>, s: f32) -> Option<Canvas> {
-    toast_with_preview(id,icon,s,false)
+/// Arrows and the settings symbols: a plain face that has these glyphs, whatever the theme.
+fn symbols() -> Font {
+    Font { face: "Segoe UI".into(), weight: 400, scale: 1.0, uppercase: false }
 }
-pub fn toast_with_preview(id: usize, icon: Option<&Icon>, s: f32, preview:bool) -> Option<Canvas> {
+
+/// Compact toast: themed surface, original icon, no glow or decorative effects.
+pub fn toast(id: usize, icon: Option<&Icon>, s: f32, theme: &Theme) -> Option<Canvas> {
+    toast_with_preview(id, icon, s, false, theme)
+}
+pub fn toast_with_preview(id: usize, icon: Option<&Icon>, s: f32, preview: bool, theme: &Theme) -> Option<Canvas> {
     let (name, score, how) = crate::locale::entry(id);
+    let (t, f) = (&theme.toast, &theme.fonts);
     let mut c = Canvas::new((TOAST_W*s).round() as i32, (TOAST_H*s).round() as i32)?;
-    c.rrect(0.0, 0.0, TOAST_W*s, TOAST_H*s, 8.0*s, (29,30,31), 247);
+    c.fill(0.0, 0.0, TOAST_W*s, TOAST_H*s, t.radius*s, &t.background);
     match icon {
-        Some(i) => c.image(i, 14.0*s, 17.0*s, 58.0*s, 5.0*s, false),
-        None => { c.circle(43.0*s, 46.0*s, 24.0*s, GREEN, 255); c.trophy(43.0*s, 46.0*s, 21.0*s, WHITE, GREEN); }
+        Some(i) => c.image(i, 14.0*s, 17.0*s, 58.0*s, t.icon_radius*s, None),
+        None => { c.circle(43.0*s, 46.0*s, 24.0*s, t.accent); c.trophy(43.0*s, 46.0*s, 21.0*s, t.on_accent); }
     }
-    c.text(if preview {crate::settings::tr("Notification preview","Notificação de teste")}else{crate::locale::text(crate::locale::Word::Unlocked)}, 84.0*s, 9.0*s, 252.0*s, 19.0*s, 12.0*s, false, GREY, LINE);
-    c.text(&format!("{score} G"), 341.0*s, 9.0*s, 65.0*s, 19.0*s, 13.0*s, true, GREEN_LIGHT, LINE | DT_RIGHT);
-    c.text(&name, 84.0*s, 29.0*s, 322.0*s, 25.0*s, 19.0*s, true, WHITE, LINE);
-    c.text(&how, 84.0*s, 55.0*s, 322.0*s, 30.0*s, 12.0*s, false, GREY, WRAP);
+    let label = if preview { crate::settings::tr("Notification preview","Notificação de teste") } else { crate::locale::text(crate::locale::Word::Unlocked) };
+    c.text(label, 84.0*s, 9.0*s, 252.0*s, 19.0*s, 12.0*s, &f.label, t.label, LINE);
+    let points = format!("{score} G");
+    if t.score_background.a > 0 {
+        // A pill hugging the score, right-aligned where the plain score would end.
+        let (pad, ph) = (9.0*s, 21.0*s);
+        let pw = c.measure(&points, 13.0*s, &f.strong) + 2.0*pad;
+        let px = 406.0*s - pw;
+        c.rrect(px, 8.0*s, pw, ph, ph/2.0, t.score_background);
+        c.text(&points, px, 8.0*s, pw, ph, 13.0*s, &f.strong, t.score, LINE | DT_CENTER);
+    } else {
+        c.text(&points, 341.0*s, 9.0*s, 65.0*s, 19.0*s, 13.0*s, &f.strong, t.score, LINE | DT_RIGHT);
+    }
+    c.text(&name, 84.0*s, 29.0*s, 322.0*s, 25.0*s, 19.0*s, &f.strong, t.title, LINE);
+    c.text(&how, 84.0*s, 55.0*s, 322.0*s, 30.0*s, 12.0*s, &f.body, t.text, WRAP);
     c.finish();
     Some(c)
 }
 
-/// Full-height flat sidebar, no floating container or card backgrounds.
-pub fn list(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32, height: i32) -> Option<Canvas> {
-    list_with_hint(p,icons,page,s,height,true,&crate::settings::Preferences::default())
+/// The drawer's background and the edge line on its inner side (away from the window edge).
+fn surface(c: &mut Canvas, s: f32, height: i32, t: &Panel, right_side: bool) {
+    c.fill(0.0, 0.0, PANEL_W*s, height as f32, 0.0, &t.background);
+    let x = if right_side { 0.0 } else { (PANEL_W-1.0)*s };
+    c.rrect(x, 0.0, s, height as f32, 0.0, t.edge);
 }
-pub fn list_with_hint(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32, height: i32, controller_hint:bool,prefs:&crate::settings::Preferences) -> Option<Canvas> {
+
+/// Full-height sidebar, no floating container or card backgrounds.
+pub fn list(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32, height: i32, theme: &Theme) -> Option<Canvas> {
+    list_with_hint(p, icons, page, s, height, true, &crate::settings::Preferences::default(), theme)
+}
+pub fn list_with_hint(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32, height: i32, controller_hint: bool, prefs: &crate::settings::Preferences, theme: &Theme) -> Option<Canvas> {
     if !s.is_finite() || s <= 0.0 { return None; }
     let page = page.min(pages().saturating_sub(1));
     let mut c = Canvas::new((PANEL_W*s).round().max(1.0) as i32, height)?;
     let h = height as f32 / s;
-    let bg = (26, 27, 28);
-    let line = (55, 57, 58);
-    let accent = (82, 174, 99);
-    c.rrect(0.0, 0.0, PANEL_W*s, height as f32, 0.0, bg, 247);
-    c.rrect((PANEL_W-1.0)*s, 0.0, s, height as f32, 0.0, line, 255);
+    let (t, f) = (&theme.panel, &theme.fonts);
+    surface(&mut c, s, height, t, prefs.right_side);
+    // The background as it is at each pixel, for cutouts that must match it exactly.
+    let backdrop = t.background.sampler(0.0, 0.0, PANEL_W*s, height as f32);
     let (n, score) = p.unlocked();
-    navigation(&mut c,s,controller_hint,prefs,false);
-    c.text(crate::locale::text(crate::locale::Word::Title), 16.0*s, 62.0*s, 312.0*s, 31.0*s, 23.0*s, true, WHITE, LINE);
-    c.circle(29.0*s, 117.0*s, 13.0*s, accent, 255);
-    c.circle(29.0*s, 117.0*s, 11.0*s, bg, 255);
-    c.text("G", 17.0*s, 105.0*s, 24.0*s, 24.0*s, 13.0*s, true, WHITE, LINE | DT_CENTER);
-    c.text(&format!("{score} / {}", crate::data::total_score()), 49.0*s, 105.0*s, 112.0*s, 24.0*s, 15.0*s, true, WHITE, LINE);
-    c.circle(186.0*s, 117.0*s, 13.0*s, accent, 255);
-    c.circle(186.0*s, 117.0*s, 11.0*s, bg, 255);
-    c.trophy(186.0*s, 117.0*s, 14.0*s, WHITE, bg);
-    c.text(&format!("{n} / {}", LIST.len()), 206.0*s, 105.0*s, 122.0*s, 24.0*s, 15.0*s, true, WHITE, LINE);
-    c.rrect(16.0*s, 140.0*s, 312.0*s, 3.0*s, 1.5*s, line, 255);
-    if n > 0 { c.rrect(16.0*s, 140.0*s, 312.0*s*n as f32/LIST.len() as f32, 3.0*s, 1.5*s, accent, 255); }
-    c.text(crate::locale::text(crate::locale::Word::All), 16.0*s, 152.0*s, 312.0*s, 23.0*s, 13.0*s, false, GREY, LINE);
+    navigation(&mut c, s, controller_hint, prefs, false, theme);
+    c.text(crate::locale::text(crate::locale::Word::Title), 16.0*s, 62.0*s, 312.0*s, 31.0*s, 23.0*s, &f.title, t.title, LINE);
+    c.ring(29.0*s, 117.0*s, 13.0*s, 2.0*s, t.accent);
+    c.text("G", 17.0*s, 105.0*s, 24.0*s, 24.0*s, 13.0*s, &f.strong, t.text, LINE | DT_CENTER);
+    c.text(&format!("{score} / {}", crate::data::total_score()), 49.0*s, 105.0*s, 112.0*s, 24.0*s, 15.0*s, &f.strong, t.text, LINE);
+    c.ring(186.0*s, 117.0*s, 13.0*s, 2.0*s, t.accent);
+    c.trophy(186.0*s, 117.0*s, 14.0*s, t.text);
+    c.text(&format!("{n} / {}", LIST.len()), 206.0*s, 105.0*s, 122.0*s, 24.0*s, 15.0*s, &f.strong, t.text, LINE);
+    c.rrect(16.0*s, 140.0*s, 312.0*s, 3.0*s, 1.5*s, t.track);
+    if n > 0 { c.rrect(16.0*s, 140.0*s, 312.0*s*n as f32/LIST.len() as f32, 3.0*s, 1.5*s, t.accent); }
+    c.text(crate::locale::text(crate::locale::Word::All), 16.0*s, 152.0*s, 312.0*s, 23.0*s, 13.0*s, &f.label, t.label, LINE);
     for slot in 0..PER_PAGE {
         let i = page * PER_PAGE + slot;
         if i >= LIST.len() { break; }
@@ -347,36 +578,30 @@ pub fn list_with_hint(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32,
         let done = e.unlocked_at != 0;
         let y = ROW_TOP + slot as f32 * ROW_H;
         let (ix, iy, sz) = (16.0*s, (y+8.0)*s, 34.0*s);
-        if let Some(Some(icon)) = icons.get(i) { c.image(icon, ix, iy, sz, 4.0*s, !done); }
-        else if done { c.trophy(ix+sz/2.0, iy+sz/2.0, 15.0*s, WHITE, bg); }
-        else { c.text("—", ix, iy, sz, sz, 13.0*s, true, GREY, LINE | DT_CENTER); }
+        if let Some(Some(icon)) = icons.get(i) { c.image(icon, ix, iy, sz, t.icon_radius*s, (!done).then_some(t.locked_icon)); }
+        else if done { c.trophy(ix+sz/2.0, iy+sz/2.0, 15.0*s, t.text); }
+        else { c.text("—", ix, iy, sz, sz, 13.0*s, &f.strong, t.muted, LINE | DT_CENTER); }
         if done {
-            c.circle(47.0*s, (y+40.0)*s, 7.0*s, bg, 255);
-            c.circle(47.0*s, (y+40.0)*s, 6.0*s, accent, 255);
-            c.check(47.0*s, (y+40.0)*s, 6.0*s, WHITE);
+            c.disc(47.0*s, (y+40.0)*s, 7.0*s, |x, y| backdrop(x, y).opaque());
+            c.circle(47.0*s, (y+40.0)*s, 6.0*s, t.accent);
+            c.check(47.0*s, (y+40.0)*s, 6.0*s, t.on_accent);
         }
-        c.text(&name, 62.0*s, (y+4.0)*s, 210.0*s, 21.0*s, 14.0*s, true, WHITE, LINE);
-        c.text(&format!("{pts} G"), 275.0*s, (y+4.0)*s, 53.0*s, 21.0*s, 13.0*s, false, if done { accent } else { GREY }, LINE | DT_RIGHT);
-        c.text(&how, 62.0*s, (y+26.0)*s, 266.0*s, 27.0*s, 12.0*s, false, GREY, WRAP);
+        c.text(&name, 62.0*s, (y+4.0)*s, 210.0*s, 21.0*s, 14.0*s, &f.strong, t.text, LINE);
+        c.text(&format!("{pts} G"), 275.0*s, (y+4.0)*s, 53.0*s, 21.0*s, 13.0*s, &f.body, if done { t.accent_text } else { t.muted }, LINE | DT_RIGHT);
+        c.text(&how, 62.0*s, (y+26.0)*s, 266.0*s, 27.0*s, 12.0*s, &f.body, t.muted, WRAP);
         let pct = if done { 100 } else { e.pct.min(100) };
         let bar_w = if pct > 0 && !done { 220.0 } else { 266.0 };
-        c.rrect(62.0*s, (y+59.0)*s, bar_w*s, 2.0*s, 1.0*s, line, 255);
-        if pct > 0 { c.rrect(62.0*s, (y+59.0)*s, bar_w*s*pct as f32/100.0, 2.0*s, 1.0*s, accent, 255); }
-        if pct > 0 && !done { c.text(&format!("{pct}%"), 284.0*s, (y+53.0)*s, 44.0*s, 14.0*s, 11.0*s, false, GREY, LINE | DT_RIGHT); }
+        c.rrect(62.0*s, (y+59.0)*s, bar_w*s, 2.0*s, 1.0*s, t.track);
+        if pct > 0 { c.rrect(62.0*s, (y+59.0)*s, bar_w*s*pct as f32/100.0, 2.0*s, 1.0*s, t.accent); }
+        if pct > 0 && !done { c.text(&format!("{pct}%"), 284.0*s, (y+53.0)*s, 44.0*s, 14.0*s, 11.0*s, &f.body, t.muted, LINE | DT_RIGHT); }
     }
     let fy = h - FOOTER_H;
-    c.rrect(16.0*s, fy*s, 312.0*s, s, 0.0, line, 255);
-    c.text(&format!("{} / {}", page+1, pages()), 16.0*s, (fy+9.0)*s, 312.0*s, 26.0*s, 14.0*s, true, WHITE, LINE | DT_CENTER);
+    c.rrect(16.0*s, fy*s, 312.0*s, s, 0.0, t.divider);
+    c.text(&format!("{} / {}", page+1, pages()), 16.0*s, (fy+9.0)*s, 312.0*s, 26.0*s, 14.0*s, &f.strong, t.text, LINE | DT_CENTER);
     c.finish();
     Some(c)
 }
 
-
-/// Monochrome gear; no font or external image dependency.
-fn gear(c:&mut Canvas,x:f32,y:f32,s:f32,bg:Rgb,fg:Rgb) {
-    for i in 0..8 { let a=i as f32*std::f32::consts::TAU/8.0; c.circle(x+a.cos()*8.0*s,y+a.sin()*8.0*s,2.5*s,fg,255); }
-    c.circle(x,y,8.7*s,fg,255); c.circle(x,y,6.0*s,bg,255); c.circle(x,y,3.5*s,fg,255); c.circle(x,y,2.0*s,bg,255);
-}
 fn button_label(mask:u16,ps:bool)->String {
     use crate::settings as cfg;
     if !ps{return cfg::controller_name(mask);}
@@ -392,12 +617,13 @@ fn prompt_width(tokens:&[String],label:&str)->f32 {
     if !tokens.is_empty()&&tokens.len()<=4&&tokens.iter().all(|x|crate::prompts::get(x).is_some()) { tokens.len() as f32*25.0+(tokens.len()-1) as f32*3.0 }
     else {(label.chars().count() as f32*5.5+8.0).clamp(24.0,112.0)}
 }
-fn prompt(c:&mut Canvas,x:f32,y:f32,s:f32,tokens:&[String],label:&str,w:f32){
+fn prompt(c:&mut Canvas,x:f32,y:f32,s:f32,tokens:&[String],label:&str,w:f32,theme:&Theme){
     if !tokens.is_empty()&&tokens.len()<=4&&tokens.iter().all(|x|crate::prompts::get(x).is_some()){
-        for (i,k) in tokens.iter().enumerate(){if let Some(icon)=crate::prompts::get(k){c.image(icon,(x+i as f32*28.0)*s,y*s,25.0*s,0.0,false);}}
+        for (i,k) in tokens.iter().enumerate(){if let Some(icon)=crate::prompts::get(k){c.image(icon,(x+i as f32*28.0)*s,y*s,25.0*s,0.0,None);}}
     }else{
-        c.rrect(x*s,(y+2.0)*s,w*s,21.0*s,3.0*s,(49,50,51),255);
-        c.text(label,(x+2.0)*s,(y+2.0)*s,(w-4.0)*s,21.0*s,if label.len()>18{9.0*s}else{11.0*s},true,WHITE,LINE|DT_CENTER);
+        let t=&theme.panel;
+        c.rrect(x*s,(y+2.0)*s,w*s,21.0*s,3.0*s,t.keycap);
+        c.text(label,(x+2.0)*s,(y+2.0)*s,(w-4.0)*s,21.0*s,if label.len()>18{9.0*s}else{11.0*s},&theme.fonts.strong,t.keycap_text,LINE|DT_CENTER);
     }
 }
 fn nav_items(p:&crate::settings::Preferences,controller:bool)->(Vec<String>,String,Vec<String>,String){
@@ -410,97 +636,139 @@ pub fn nav_target(p:&crate::settings::Preferences,controller:bool,x:f32,y:f32)->
     let split=16.0+lw+5.0+42.0+2.5;let end=16.0+lw+5.0+42.0+5.0+42.0+5.0+rw;
     if x>=16.0&&x<split{Some(false)}else if x>=split&&x<=end{Some(true)}else{None}
 }
-fn navigation(c:&mut Canvas,s:f32,controller:bool,p:&crate::settings::Preferences,settings:bool){
+fn navigation(c:&mut Canvas,s:f32,controller:bool,p:&crate::settings::Preferences,settings:bool,theme:&Theme){
+    let t=&theme.panel;
     let (l,ll,r,rl)=nav_items(p,controller);let lw=prompt_width(&l,&ll);let rw=prompt_width(&r,&rl);
-    prompt(c,16.0,10.0,s,&l,&ll,lw);
+    prompt(c,16.0,10.0,s,&l,&ll,lw,theme);
     let start=16.0+lw+5.0;
     for (i,active) in [!settings,settings].into_iter().enumerate(){
-        let x=start+i as f32*47.0;let bg=if active{(235,235,235)}else{(43,44,45)};let fg=if active{(28,29,30)}else{GREY};
-        c.rrect(x*s,10.0*s,42.0*s,25.0*s,0.0,(72,73,74),255);
-        c.rrect((x+1.0)*s,11.0*s,40.0*s,23.0*s,0.0,bg,255);
-        if i==0{c.trophy((x+21.0)*s,22.5*s,17.0*s,fg,bg);}else{gear(c,(x+21.0)*s,22.5*s,0.8*s,bg,fg);}
+        let x=start+i as f32*47.0;
+        let (bg,fg)=if active{(t.tab_active,t.tab_active_text)}else{(t.tab,t.tab_text)};
+        c.outline(x*s,10.0*s,42.0*s,25.0*s,s,t.tab_edge);
+        c.rrect((x+1.0)*s,11.0*s,40.0*s,23.0*s,0.0,bg);
+        if i==0{c.trophy((x+21.0)*s,22.5*s,17.0*s,fg);}else{c.gear((x+21.0)*s,22.5*s,0.8*s,fg);}
     }
-    prompt(c,start+94.0,10.0,s,&r,&rl,rw);
+    prompt(c,start+94.0,10.0,s,&r,&rl,rw,theme);
 }
-pub fn preferences(p:&crate::settings::Preferences,page:usize,selected:usize,s:f32,height:i32,saved:bool,capture:Option<Option<usize>>,pad_capture:Option<u16>,capture_error:bool,capture_settings:usize,controller_hint:bool,_gate_installed:bool)->Option<Canvas>{
+
+/// What the Interface page shows about themes.
+pub struct ThemeRow<'a> {
+    /// The active theme's name.
+    pub name: &'a str,
+    /// The active theme file's name without .ini; `None` for the built-in theme.
+    pub file: Option<&'a str>,
+    /// The last try to open the themes folder failed.
+    pub folder_error: bool,
+}
+
+/// The settings pages: the root list of categories, or one category's rows.
+pub fn preferences(p:&crate::settings::Preferences,page:usize,selected:usize,s:f32,height:i32,saved:bool,capture:Option<Option<usize>>,pad_capture:Option<u16>,capture_error:bool,capture_settings:usize,controller_hint:bool,_gate_installed:bool,theme:&Theme,themes:&ThemeRow)->Option<Canvas>{
     use crate::settings::{self as cfg,tr};
+    let (t,f)=(&theme.panel,&theme.fonts);
+    let sym=symbols();
     let mut c=Canvas::new((PANEL_W*s).round().max(1.0) as i32,height)?;
-    let h=height as f32/s; let bg=(26,27,28); let line=(55,57,58); let highlight=(38,40,41);
-    c.rrect(0.0,0.0,PANEL_W*s,height as f32,0.0,bg,247);
-    c.rrect((PANEL_W-1.0)*s,0.0,s,height as f32,0.0,line,255);
-    navigation(&mut c,s,controller_hint,p,true);
-    c.text(cfg::title(page),16.0*s,62.0*s,312.0*s,31.0*s,23.0*s,true,WHITE,LINE);
-    c.rrect(16.0*s,108.0*s,312.0*s,s,0.0,line,255);
+    let h=height as f32/s;
+    surface(&mut c,s,height,t,p.right_side);
+    navigation(&mut c,s,controller_hint,p,true,theme);
+    c.text(cfg::title(page),16.0*s,62.0*s,312.0*s,31.0*s,23.0*s,&f.title,t.title,LINE);
+    c.rrect(16.0*s,108.0*s,312.0*s,s,0.0,t.divider);
+    // The selected row: its fill and marker, and the text colors on it.
+    let highlight=|c:&mut Canvas,y:f32,rh:f32,inset:f32| {
+        c.fill(8.0*s,y*s,328.0*s,rh*s,t.selection_radius*s,&t.selection);
+        c.rrect(8.0*s,(y+inset)*s,2.0*s,(rh-2.0*inset)*s,0.0,t.selection_marker);
+    };
+    let colors=|on:bool| if on {(t.selection_text,t.selection_muted)} else {(t.text,t.muted)};
     if page==cfg::ROOT {
-        let descriptions=[tr("Controller and keyboard shortcuts","Controle e atalhos do teclado"),tr("Unlock alerts and sounds","Avisos e sons de conquistas"),tr("Scale and opacity","Escala e opacidade"),tr("Automatic game pause","Pausa automática do jogo"),tr("Preferences only","Somente preferências")];
+        let descriptions=[tr("Controller and keyboard shortcuts","Controle e atalhos do teclado"),tr("Unlock alerts and sounds","Avisos e sons de conquistas"),tr("Scale, opacity and theme","Escala, opacidade e tema"),tr("Automatic game pause","Pausa automática do jogo"),tr("Preferences only","Somente preferências")];
         let symbols=["⌨","♪","▣","◇","↺"];
         for i in 0..cfg::page_rows(page) {
             let y=cfg::row_top(page,i);
-            if i==selected {c.rrect(8.0*s,y*s,328.0*s,62.0*s,2.0*s,highlight,255);c.rrect(8.0*s,(y+8.0)*s,2.0*s,46.0*s,0.0,WHITE,255);}
+            if i==selected {highlight(&mut c,y,62.0,8.0);}
+            let (text,muted)=colors(i==selected);
             let name=if i<4 {cfg::title(i+1)} else {tr("Restore defaults","Restaurar padrões")};
-            c.text(symbols[i],16.0*s,(y+13.0)*s,30.0*s,32.0*s,20.0*s,false,GREY,LINE|DT_CENTER);
-            c.text(name,57.0*s,(y+8.0)*s,236.0*s,24.0*s,16.0*s,true,WHITE,LINE);
-            c.text(descriptions[i],57.0*s,(y+32.0)*s,240.0*s,20.0*s,12.0*s,false,GREY,LINE);
-            if i<4 {c.text("›",302.0*s,(y+12.0)*s,26.0*s,32.0*s,23.0*s,false,GREY,LINE|DT_CENTER);}
-            c.rrect(16.0*s,(y+62.0)*s,312.0*s,s,0.0,line,255);
+            c.text(symbols[i],16.0*s,(y+13.0)*s,30.0*s,32.0*s,20.0*s,&sym,muted,LINE|DT_CENTER);
+            c.text(name,57.0*s,(y+8.0)*s,236.0*s,24.0*s,16.0*s,&f.strong,text,LINE);
+            c.text(descriptions[i],57.0*s,(y+32.0)*s,240.0*s,20.0*s,12.0*s,&f.body,muted,LINE);
+            if i<4 {c.text("›",302.0*s,(y+12.0)*s,26.0*s,32.0*s,23.0*s,&sym,muted,LINE|DT_CENTER);}
+            c.rrect(16.0*s,(y+62.0)*s,312.0*s,s,0.0,t.divider);
         }
     } else {
         let on=|v:bool| if v {tr("On","Sim")}else{tr("Off","Não")};
-        let reset=(tr("Restore defaults","Restaurar padrões"),String::new(),tr("This category only","Apenas esta categoria"));
-        let entries:Vec<(&str,String,&str)>=match page {
+        let reset=(tr("Restore defaults","Restaurar padrões"),String::new(),tr("This category only","Apenas esta categoria").to_owned());
+        let theme_desc=match themes.file {Some(file)=>format!("{file}.ini"),None=>tr("Built-in or from the themes folder","Padrão ou da pasta themes").to_owned()};
+        let folder_desc=if themes.folder_error {tr("Could not open the themes folder","Não foi possível abrir a pasta themes")} else {tr("Add, edit or share theme files","Adicione, edite ou compartilhe temas")};
+        let seconds=p.notification_seconds();
+        let entries:Vec<(&str,String,String)>=match page {
             1=>vec![
-                (tr("Controller","Controle"),button_label(p.controller,p.ps_prompts),""),
-                (tr("Keyboard","Teclado"),cfg::shortcut_name(p.shortcut),""),
-                (tr("Controller","Controle"),button_label(p.achievements_pad,p.ps_prompts),""),
-                (tr("Keyboard","Teclado"),cfg::shortcut_name(p.achievements_key),""),
-                (tr("Controller","Controle"),button_label(p.settings_pad,p.ps_prompts),""),
-                (tr("Keyboard","Teclado"),cfg::shortcut_name(p.settings_key),""),
-                (tr("Controller icons","Ícones do controle"),if p.ps_prompts{"PS".into()}else{"Xbox".into()},tr("PlayStation uses mapped XInput","PlayStation usa XInput emulado")),
-                (if p.controller==0{tr("Restore Xbox Guide","Restaurar Xbox Guide")}else{tr("Disable controller shortcut","Desativar atalho do controle")},String::new(),tr("Keyboard access stays available","O atalho do teclado permanece ativo")),reset],
-            2=>vec![(tr("Unlock notifications","Notificações"),on(p.notifications).into(),tr("Show achievement alerts","Exibir avisos de conquistas")),(tr("Notification sound","Som de notificação"),on(p.sound).into(),tr("Play the achievement chime","Reproduzir som de conquista")),(tr("Volume","Volume"),format!("{}%",p.volume_pct()),tr("Notification audio","Áudio das notificações")),(tr("Test notification","Testar notificação"),String::new(),tr("Preview the current sound and alert","Prévia do aviso e som atuais")),reset],
-            3=>vec![(tr("Interface scale","Escala da interface"),format!("{}%",p.scale_pct()),tr("Relative to the game window","Relativa à janela do jogo")),(tr("Panel opacity","Opacidade do painel"),format!("{}%",p.opacity_pct()),tr("Sidebar transparency","Transparência da barra lateral")),reset],
-            _=>vec![(tr("Automatic pause","Pausa automática"),on(p.pause).into(),tr("Applies next time you open","Vale na próxima abertura")),reset]
+                (tr("Controller","Controle"),button_label(p.controller,p.ps_prompts),String::new()),
+                (tr("Keyboard","Teclado"),cfg::shortcut_name(p.shortcut),String::new()),
+                (tr("Controller","Controle"),button_label(p.achievements_pad,p.ps_prompts),String::new()),
+                (tr("Keyboard","Teclado"),cfg::shortcut_name(p.achievements_key),String::new()),
+                (tr("Controller","Controle"),button_label(p.settings_pad,p.ps_prompts),String::new()),
+                (tr("Keyboard","Teclado"),cfg::shortcut_name(p.settings_key),String::new()),
+                (tr("Controller icons","Ícones do controle"),if p.ps_prompts{"PS".into()}else{"Xbox".into()},tr("PlayStation uses mapped XInput","PlayStation usa XInput emulado").into()),
+                (if p.controller==0{tr("Restore Xbox Guide","Restaurar Xbox Guide")}else{tr("Disable controller shortcut","Desativar atalho do controle")},String::new(),tr("Keyboard access stays available","O atalho do teclado permanece ativo").into()),reset],
+            2=>vec![
+                (tr("Unlock notifications","Notificações"),on(p.notifications).into(),tr("Show achievement alerts","Exibir avisos de conquistas").into()),
+                (tr("Notification sound","Som de notificação"),on(p.sound).into(),tr("Play the achievement chime","Reproduzir som de conquista").into()),
+                (tr("Volume","Volume"),format!("{}%",p.volume_pct()),tr("Notification audio","Áudio das notificações").into()),
+                (tr("Test notification","Testar notificação"),String::new(),tr("Preview the current sound and alert","Prévia do aviso e som atuais").into()),
+                (tr("Notification position","Posição da notificação"),cfg::corner_name(p.notification_corner()).into(),tr("Corner of the game window","Canto da janela do jogo").into()),
+                (tr("Notification duration","Duração da notificação"),format!("{seconds} s"),tr("Time on screen","Tempo na tela").into()),
+                reset],
+            3=>vec![
+                (tr("Interface scale","Escala da interface"),format!("{}%",p.scale_pct()),tr("Relative to the game window","Relativa à janela do jogo").into()),
+                (tr("Panel opacity","Opacidade do painel"),format!("{}%",p.opacity_pct()),tr("Sidebar transparency","Transparência da barra lateral").into()),
+                (tr("Panel side","Lado do painel"),if p.right_side{tr("Right","Direita")}else{tr("Left","Esquerda")}.into(),tr("Edge of the game window","Borda da janela do jogo").into()),
+                (tr("Theme","Tema"),themes.name.to_owned(),theme_desc),
+                (tr("Open themes folder","Abrir pasta themes"),String::new(),folder_desc.into()),
+                reset],
+            _=>vec![(tr("Automatic pause","Pausa automática"),on(p.pause).into(),tr("Applies next time you open","Vale na próxima abertura").into()),reset]
         };
         for (i,(name,value,desc)) in entries.iter().enumerate(){
             let y=cfg::row_top(page,i);
+            let (text,muted)=colors(i==selected);
             let binding=page==1&&i<6;
             if binding {
                 // Three action groups, each with its controller and keyboard bindings.
                 if i%2==0 {
                     let group=[tr("Open / close overlay","Abrir / fechar painel"),tr("Go to achievements","Acessar conquistas"),tr("Go to settings","Acessar configurações")][i/2];
-                    c.text(group,16.0*s,(y-24.0)*s,312.0*s,22.0*s,14.0*s,true,WHITE,LINE);
+                    c.text(group,16.0*s,(y-24.0)*s,312.0*s,22.0*s,14.0*s,&f.strong,t.text,LINE);
                 }
-                if i==selected {c.rrect(8.0*s,y*s,328.0*s,36.0*s,2.0*s,highlight,255);c.rrect(8.0*s,(y+5.0)*s,2.0*s,26.0*s,0.0,WHITE,255);}
-                c.text(name,22.0*s,(y+5.0)*s,103.0*s,26.0*s,13.0*s,false,GREY,LINE);
+                if i==selected {highlight(&mut c,y,36.0,5.0);}
+                c.text(name,22.0*s,(y+5.0)*s,103.0*s,26.0*s,13.0*s,&f.body,muted,LINE);
                 let target=i/2==capture_settings;
                 let capturing=target&&(if i%2==0{pad_capture.is_some()}else{capture.is_some()});
                 let display=if !capturing{value.clone()}else if i%2==0 {match pad_capture{Some(0)=>tr("Press buttons...","Pressione os botões...").into(),Some(mask)=>button_label(mask,p.ps_prompts),None=>value.clone()}}else{match capture {Some(Some(code))=>cfg::shortcut_name(code),Some(None)=>tr("Press keys...","Pressione as teclas...").into(),None=>value.clone()}};
                 // Controller/keycap artwork is reserved for the top navigation bar.
                 // Keep bindings and live capture feedback as plain, right-aligned text.
-                c.text(&display,126.0*s,(y+5.0)*s,174.0*s,26.0*s,if display.chars().count()>22{11.0*s}else{13.0*s},false,WHITE,LINE|DT_RIGHT);
-                if !capturing{c.text("›",306.0*s,(y+5.0)*s,20.0*s,26.0*s,18.0*s,false,GREY,LINE|DT_CENTER);}
-                if i%2==1{c.rrect(16.0*s,(y+38.0)*s,312.0*s,s,0.0,line,255);}
+                c.text(&display,126.0*s,(y+5.0)*s,174.0*s,26.0*s,if display.chars().count()>22{11.0*s}else{13.0*s},&f.body,text,LINE|DT_RIGHT);
+                if !capturing{c.text("›",306.0*s,(y+5.0)*s,20.0*s,26.0*s,18.0*s,&sym,muted,LINE|DT_CENTER);}
+                if i%2==1{c.rrect(16.0*s,(y+38.0)*s,312.0*s,s,0.0,t.divider);}
                 continue;
             }
-            if i==selected {c.rrect(8.0*s,y*s,328.0*s,62.0*s,2.0*s,highlight,255);c.rrect(8.0*s,(y+8.0)*s,2.0*s,46.0*s,0.0,WHITE,255);}
-            c.text(name,16.0*s,(y+5.0)*s,if value.is_empty(){284.0*s}else{206.0*s},23.0*s,if name.chars().count()>30{12.0*s}else{15.0*s},true,WHITE,LINE);
+            if i==selected {highlight(&mut c,y,62.0,8.0);}
+            let name_w=if value.is_empty(){284.0}else{cfg::value_arrow_x(page,i)-24.0};
+            // Long names use a smaller size instead of an ellipsis, where that is enough.
+            let size=if c.measure(name,15.0*s,&f.strong)>name_w*s {12.0} else {15.0};
+            c.text(name,16.0*s,(y+5.0)*s,name_w*s,23.0*s,size*s,&f.strong,text,LINE);
             if value.is_empty() {
-                c.text("›",302.0*s,(y+8.0)*s,26.0*s,32.0*s,23.0*s,false,GREY,LINE|DT_CENTER);
-                c.text(desc,16.0*s,(y+31.0)*s,312.0*s,30.0*s,12.0*s,false,GREY,WRAP);
+                c.text("›",302.0*s,(y+8.0)*s,26.0*s,32.0*s,23.0*s,&sym,muted,LINE|DT_CENTER);
             } else {
-                c.text("‹",230.0*s,(y+5.0)*s,20.0*s,23.0*s,18.0*s,false,GREY,LINE|DT_CENTER);
-                c.text(value,250.0*s,(y+5.0)*s,55.0*s,23.0*s,14.0*s,false,WHITE,LINE|DT_CENTER);
-                c.text("›",305.0*s,(y+5.0)*s,23.0*s,23.0*s,18.0*s,false,GREY,LINE|DT_CENTER);
-                c.text(desc,16.0*s,(y+31.0)*s,312.0*s,30.0*s,12.0*s,false,GREY,WRAP);
+                let ax=cfg::value_arrow_x(page,i);
+                c.text("‹",ax*s,(y+5.0)*s,20.0*s,23.0*s,18.0*s,&sym,muted,LINE|DT_CENTER);
+                c.text(value,(ax+20.0)*s,(y+5.0)*s,(285.0-ax)*s,23.0*s,14.0*s,&f.body,text,LINE|DT_CENTER);
+                c.text("›",305.0*s,(y+5.0)*s,23.0*s,23.0*s,18.0*s,&sym,muted,LINE|DT_CENTER);
             }
-            c.rrect(16.0*s,(y+62.0)*s,312.0*s,s,0.0,line,255);
+            c.text(desc,16.0*s,(y+31.0)*s,312.0*s,30.0*s,12.0*s,&f.body,muted,WRAP);
+            c.rrect(16.0*s,(y+62.0)*s,312.0*s,s,0.0,t.divider);
         }
         if page==1 {
             let hint=if capture_error {tr("Reserved input. Try another shortcut.","Comando reservado. Tente outro atalho.")}else if pad_capture.is_some(){if p.ps_prompts{tr("Release to save · Circle or Esc cancels","Solte para salvar · Círculo ou Esc cancela")}else{tr("Release to save · B or Esc cancels","Solte para salvar · B ou Esc cancela")}}else if capture.is_some(){tr("Release keys to save · Esc to cancel","Solte para salvar · Esc cancela")}else{tr("Select shortcut to change it","Selecione o atalho para alterá-lo")};
-            c.text(hint,16.0*s,(cfg::rows_end(page)+10.0)*s,312.0*s,36.0*s,12.0*s,false,GREY,WRAP);
+            c.text(hint,16.0*s,(cfg::rows_end(page)+10.0)*s,312.0*s,36.0*s,12.0*s,&f.body,t.muted,WRAP);
         }
     }
-    if !saved {c.text(tr("Could not save preferences","Não foi possível salvar"),16.0*s,(h-37.0)*s,312.0*s,26.0*s,12.0*s,false,GREY,LINE|DT_CENTER);}
+    if !saved {c.text(tr("Could not save preferences","Não foi possível salvar"),16.0*s,(h-37.0)*s,312.0*s,26.0*s,12.0*s,&f.body,t.muted,LINE|DT_CENTER);}
     c.finish();Some(c)
 }
 
@@ -523,6 +791,99 @@ mod layout_tests {
             assert!(ROW_TOP+PER_PAGE as f32*ROW_H <= height as f32/s-FOOTER_H+0.01);
             let ts = fit_scale(w,h,TOAST_W,TOAST_H);
             assert!(ts>0.0 && TOAST_W*ts <= w-15.0 && TOAST_H*ts <= h-15.0);
+        }
+    }
+
+    /// The premultiplied pixel a fill sampler predicts.
+    fn premultiplied(c: Color) -> [u32; 4] {
+        let pm = |v: u8| (v as u32 * c.a as u32 + 127) / 255;
+        [c.a as u32, pm(c.r), pm(c.g), pm(c.b)]
+    }
+
+    fn channels(p: u32) -> [u32; 4] {
+        [p >> 24, (p >> 16) & 255, (p >> 8) & 255, p & 255]
+    }
+
+    #[test]
+    fn missing_faces_fall_back_to_an_installed_sans_serif_face() {
+        let mut c = Canvas::new(8, 8).expect("canvas");
+        // The names in the font file GDI selected: no substitution entry can change them.
+        let names = |c: &mut Canvas, font: &Font| {
+            let _selected = c.font("Aa", 16.0, font).expect("a font");
+            unsafe { file_names(c.dc) }.expect("a font with a name table")
+        };
+        let missing = Font { face: "No Such Face, Nor This One".into(), weight: 400, scale: 1.0, uppercase: false };
+        let first = names(&mut c, &missing);
+        let fallback = FALLBACK_FACES.iter().find(|f| names_match(f, &first)).unwrap_or_else(|| panic!("not a fallback face: {first:?}"));
+        // Again, with the missing faces remembered: the same font.
+        assert_eq!(names(&mut c, &missing), first);
+        assert_eq!(FACES.with(|f| f.borrow().get("No Such Face").copied()), Some(false));
+        // A face that is installed is used.
+        let installed = Font { face: fallback.to_string(), weight: 700, scale: 1.0, uppercase: false };
+        assert!(names_match(fallback, &names(&mut c, &installed)));
+    }
+
+    #[test]
+    fn face_names_match_the_font_file() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(names_match("Segoe UI", &names(&["Segoe UI", "Segoe UI Bold"])));
+        assert!(names_match("segoe ui", &names(&["Segoe UI Semibold"])));
+        assert!(names_match("Bahnschrift Condensed", &names(&["Bahnschrift"])));
+        // Proton's replacement for Segoe UI, and a face that only shares a first word.
+        assert!(!names_match("Segoe UI", &names(&["Times New Roman", "Liberation Serif"])));
+        assert!(!names_match("Segoe UI", &names(&["Segoe Print"])));
+        assert!(!names_match("Noto Sans", &names(&["Noto Serif"])));
+    }
+
+    #[test]
+    fn translucent_text_blends_with_the_surface() {
+        let font = Font { face: "Segoe UI".into(), weight: 700, scale: 1.0, uppercase: false };
+        let brightest = |alpha: u8| {
+            let mut c = Canvas::new(48, 32).expect("canvas");
+            c.rrect(0.0, 0.0, 48.0, 32.0, 0.0, Color { r: 0, g: 0, b: 0, a: 255 });
+            c.text("HI", 0.0, 0.0, 48.0, 32.0, 26.0, &font, Color { r: 255, g: 255, b: 255, a: alpha }, LINE | DT_CENTER);
+            c.px().iter().map(|p| (p >> 8) & 255).max().unwrap()
+        };
+        assert!(brightest(255) >= 250);
+        assert!((120..=136).contains(&brightest(128)), "{}", brightest(128));
+        assert_eq!(brightest(0), 0);
+    }
+
+    #[test]
+    fn themed_surfaces_use_the_theme_backgrounds() {
+        let classic = Theme::parse(include_str!("../themes/classic.ini")).theme;
+        let mut p = Progress::new();
+        p.apply(1, 100, 5);
+        p.apply(2, 40, 5);
+        let rows = ThemeRow { name: "Dusk", file: None, folder_error: true };
+        for theme in [Theme::builtin(), classic] {
+            let at = theme.panel.background.sampler(0.0, 0.0, 344.0, 1080.0);
+            let background = |c: &mut Canvas, x: usize, y: usize| {
+                let (want, got) = (premultiplied(at(x as f32 + 0.5, y as f32 + 0.5)), channels(c.px()[y * 344 + x]));
+                want.iter().zip(got).all(|(a, b)| a.abs_diff(b) <= 1)
+            };
+            for right_side in [false, true] {
+                let prefs = crate::settings::Preferences { right_side, ..Default::default() };
+                let mut drawers = vec![list_with_hint(&p, &[], 0, 1.0, 1080, false, &prefs, &theme).expect("drawer canvas")];
+                for page in 0..=4 {
+                    drawers.push(preferences(&prefs, page, 1, 1.0, 1080, false, None, None, false, 0, true, false, &theme, &rows).expect("settings canvas"));
+                }
+                for c in &mut drawers {
+                    assert_eq!((c.w, c.h), (344, 1080));
+                    // Margins left of the content: background only.
+                    for (x, y) in [(4, 4), (6, 540), (4, 1075)] {
+                        assert!(background(c, x, y), "{}: drawer ({x},{y})", theme.name);
+                    }
+                    // The edge line is on the inner side: away from the window edge.
+                    let (inner, outer) = if right_side { (0, 343) } else { (343, 0) };
+                    assert!(!background(c, inner, 540) && background(c, outer, 540), "{}: right_side={right_side} edge", theme.name);
+                }
+            }
+            let mut t = toast(0, None, 1.0, &theme).expect("toast canvas");
+            assert_eq!((t.w, t.h), (420, 92));
+            let at = theme.toast.background.sampler(0.0, 0.0, 420.0, 92.0);
+            let (want, got) = (premultiplied(at(200.5, 3.5)), channels(t.px()[3 * 420 + 200]));
+            assert!(want.iter().zip(got).all(|(a, b)| a.abs_diff(b) <= 1), "{}: toast {got:?} != {want:?}", theme.name);
         }
     }
 }

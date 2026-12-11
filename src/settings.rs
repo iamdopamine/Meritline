@@ -8,12 +8,16 @@ const V4_VALUE: &str = "PreferencesV4";
 const V3_VALUE: &str = "PreferencesV3";
 const V2_VALUE: &str = "PreferencesV2";
 const LEGACY_VALUE: &str = "PreferencesV1";
+// Layout and theme live in their own values, so builds that predate them read PreferencesV5 unchanged.
+const LAYOUT_VALUE: &str = "LayoutV1";
+const THEME_VALUE: &str = "Theme";
 #[link(name="advapi32")]
 extern "system" {
     fn RegGetValueW(key: HANDLE, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
     fn RegCreateKeyExW(key: HANDLE, sub: *const u16, reserved: u32, class: *mut u16, options: u32, access: u32, security: *const c_void, result: *mut HANDLE, disposition: *mut u32) -> i32;
     fn RegSetValueExW(key: HANDLE, value: *const u16, reserved: u32, ty: u32, data: *const u8, size: u32) -> i32;
     fn RegCloseKey(key: HANDLE) -> i32;
+    fn RegDeleteKeyValueW(key: HANDLE, sub: *const u16, value: *const u16) -> i32;
 }
 pub const CTRL:usize=0x100;
 pub const SHIFT:usize=0x200;
@@ -83,10 +87,23 @@ impl PadCapture {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Preferences { pub controller: u16, pub shortcut: usize, pub settings_pad:u16, pub settings_key:usize, pub achievements_pad:u16, pub achievements_key:usize, pub ps_prompts:bool, pub pause: bool, pub notifications: bool, pub sound: bool, pub volume: usize, pub scale: usize, pub opacity: usize }
+pub struct Preferences { pub controller: u16, pub shortcut: usize, pub settings_pad:u16, pub settings_key:usize, pub achievements_pad:u16, pub achievements_key:usize, pub ps_prompts:bool, pub pause: bool, pub notifications: bool, pub sound: bool, pub volume: usize, pub scale: usize, pub opacity: usize,
+    /// The panel is docked to the right edge of the game window instead of the left.
+    pub right_side: bool,
+    /// Index into `CORNERS`: where notifications show.
+    pub corner: usize,
+    /// Index into `DURATIONS`: how long notifications stay on screen.
+    pub duration: usize }
 impl Default for Preferences {
-    fn default() -> Self { Self { controller:GUIDE, shortcut:DEFAULT_SHORTCUT, settings_pad:DEFAULT_SETTINGS_PAD, settings_key:DEFAULT_SETTINGS_KEY, achievements_pad:DEFAULT_ACHIEVEMENTS_PAD, achievements_key:DEFAULT_ACHIEVEMENTS_KEY, ps_prompts:false, pause:true, notifications:true, sound:true, volume:4, scale:5, opacity:4 } }
+    fn default() -> Self { Self { controller:GUIDE, shortcut:DEFAULT_SHORTCUT, settings_pad:DEFAULT_SETTINGS_PAD, settings_key:DEFAULT_SETTINGS_KEY, achievements_pad:DEFAULT_ACHIEVEMENTS_PAD, achievements_key:DEFAULT_ACHIEVEMENTS_KEY, ps_prompts:false, pause:true, notifications:true, sound:true, volume:4, scale:5, opacity:4, right_side:false, corner:0, duration:DEFAULT_DURATION } }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Corner { TopRight, BottomRight, BottomLeft, TopLeft }
+/// Clockwise, so Left and Right in the menu move the notification around the window.
+pub const CORNERS:[Corner;4]=[Corner::TopRight,Corner::BottomRight,Corner::BottomLeft,Corner::TopLeft];
+pub const DURATIONS:[f32;6]=[3.0,4.5,6.0,8.0,10.0,15.0];
+const DEFAULT_DURATION:usize=1;
+pub fn corner_name(c:Corner)->&'static str {match c {Corner::TopRight=>tr("Top right",""),Corner::BottomRight=>tr("Bottom right",""),Corner::BottomLeft=>tr("Bottom left",""),Corner::TopLeft=>tr("Top left","")}}
 impl Preferences {
     // New registry value; migrate V1 on read and preserve it for rollback. No new files.
     fn pack(self) -> u64 { 0x4f00000000000000 | (self.controller as u64)<<24 | (self.pause as u64)<<1 | (self.notifications as u64)<<2 | (self.sound as u64)<<3 | (self.volume as u64)<<4 | (self.scale as u64)<<7 | (self.opacity as u64)<<10 | (self.shortcut as u64)<<13 }
@@ -155,7 +172,7 @@ impl Preferences {
     pub fn load()->Self {
         let mut data=[0u8;24];let mut size=24u32;
         let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(VALUE).as_ptr(),0x8,std::ptr::null_mut(),data.as_mut_ptr().cast(),&mut size)};
-        if status==0&&size==24 {if let Some(p)=Self::unpack_v5(data){return p;}}
+        if status==0&&size==24 {if let Some(p)=Self::unpack_v5(data){return p.with_layout(read_layout());}}
         let mut old=[0u8;16];let mut size=16u32;
         let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(V4_VALUE).as_ptr(),0x8,std::ptr::null_mut(),old.as_mut_ptr().cast(),&mut size)};
         if status==0&&size==16 {if let Some(p)=Self::unpack_v4(old){return p.migrate_nav();}}
@@ -163,16 +180,28 @@ impl Preferences {
             let mut n=0u64; let expected=if value==V3_VALUE{8}else{4}; let mut bytes=expected;
             let flags=if value==V3_VALUE{0x40}else{0x10};
             let status=unsafe {RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(value).as_ptr(),flags,std::ptr::null_mut(),(&mut n as *mut u64).cast(),&mut bytes)};
-            if status==0 && bytes==expected {if let Some(p)=Self::unpack(n){return p.migrate_nav();}}
+            if status==0 && bytes==expected {if let Some(p)=Self::unpack(n){return p.migrate_nav().with_layout(read_layout());}}
         }
-        Self::default()
+        Self::default().with_layout(read_layout())
     }
+    fn pack_layout(self)->u64 {0x4c31_0000_0000_0000|(self.right_side as u64)|((self.corner as u64)<<1)|((self.duration as u64)<<4)}
+    fn with_layout(mut self,n:Option<u64>)->Self {
+        if let Some(n)=n.filter(|n|n>>48==0x4c31) {
+            let (corner,duration)=(((n>>1)&7) as usize,((n>>4)&15) as usize);
+            if corner<CORNERS.len()&&duration<DURATIONS.len() {self.right_side=n&1!=0;self.corner=corner;self.duration=duration;}
+        }
+        self
+    }
+    pub fn notification_corner(self)->Corner {CORNERS[self.corner.min(CORNERS.len()-1)]}
+    pub fn notification_seconds(self)->f32 {DURATIONS[self.duration.min(DURATIONS.len()-1)]}
     pub fn save(self)->bool {
         if !self.shortcuts_valid(){return false;}
         let mut key=std::ptr::null_mut();
         unsafe {
             if RegCreateKeyExW(HKCU,wide(PATH).as_ptr(),0,std::ptr::null_mut(),0,2,std::ptr::null(),&mut key,std::ptr::null_mut())!=0 {return false;}
-            let n=self.pack_v5(); let ok=RegSetValueExW(key,wide(VALUE).as_ptr(),0,3,n.as_ptr(),24)==0;
+            let n=self.pack_v5(); let mut ok=RegSetValueExW(key,wide(VALUE).as_ptr(),0,3,n.as_ptr(),24)==0;
+            let layout=self.pack_layout().to_le_bytes();
+            ok&=RegSetValueExW(key,wide(LAYOUT_VALUE).as_ptr(),0,3,layout.as_ptr(),8)==0;
             RegCloseKey(key); ok
         }
     }
@@ -187,6 +216,34 @@ impl Preferences {
             (1,0)=>self.pause=!self.pause,(1,1)=>self.notifications=!self.notifications,(1,2)=>self.sound=!self.sound,(1,3)=>self.volume=step(self.volume,4),
             (2,0)=>self.scale=step(self.scale,5),(2,1)=>self.opacity=step(self.opacity,4),
             (_,r) if r==rows(tab)-1=>*self=Self::default(), _=>{}
+        }
+    }
+}
+fn read_layout()->Option<u64> {
+    let mut n=0u64;let mut size=8u32;
+    let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(LAYOUT_VALUE).as_ptr(),0x8,std::ptr::null_mut(),(&mut n as *mut u64).cast(),&mut size)};
+    (status==0&&size==8).then_some(n)
+}
+/// The selected theme file's name; `None` means the built-in theme.
+pub fn load_theme()->Option<String> {
+    let mut buf=[0u16;260];let mut size=(buf.len()*2) as u32;
+    let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(THEME_VALUE).as_ptr(),0x2,std::ptr::null_mut(),buf.as_mut_ptr().cast(),&mut size)};
+    if status!=0 {return None;}
+    let n=(size as usize/2).min(buf.len());
+    let name=String::from_utf16_lossy(&buf[..n]);
+    let name=name.trim_end_matches('\0').trim();
+    (!name.is_empty()).then(||name.to_owned())
+}
+pub fn save_theme(name:Option<&str>)->bool {
+    unsafe {
+        match name {
+            None=>{let status=RegDeleteKeyValueW(HKCU,wide(PATH).as_ptr(),wide(THEME_VALUE).as_ptr());status==0||status==2}
+            Some(name)=>{
+                let mut key=std::ptr::null_mut();
+                if RegCreateKeyExW(HKCU,wide(PATH).as_ptr(),0,std::ptr::null_mut(),0,2,std::ptr::null(),&mut key,std::ptr::null_mut())!=0 {return false;}
+                let v=wide(name);let ok=RegSetValueExW(key,wide(THEME_VALUE).as_ptr(),0,1,v.as_ptr().cast(),(v.len()*2) as u32)==0;
+                RegCloseKey(key);ok
+            }
         }
     }
 }
@@ -209,7 +266,20 @@ pub fn row_at(page:usize,y:f32)->Option<usize> {
     (0..page_rows(page)).find(|&r| (row_top(page,r)..row_top(page,r)+row_height(page,r)).contains(&y))
 }
 pub fn rows_end(page:usize)->f32 {let n=page_rows(page);if n==0{row_y(page)}else{row_top(page,n-1)+row_height(page,n-1)}}
-pub fn page_rows(page:usize)->usize {match page {0=>4,1=>9,2=>5,3=>3,4=>2,_=>0}}
+pub fn page_rows(page:usize)->usize {match page {0=>4,1=>9,2=>7,3=>6,4=>2,_=>0}}
+/// Rows whose values are words, not short numbers: they get a wider value box.
+pub fn wide_value(page:usize,row:usize)->bool {matches!((page,row),(2,4)|(3,2)|(3,3))}
+pub const VALUE_W:f32=55.0;
+pub const WIDE_VALUE_W:f32=120.0;
+/// The x of the left arrow of a row's value, at the 1080p scale.
+pub fn value_arrow_x(page:usize,row:usize)->f32 {305.0-if wide_value(page,row){WIDE_VALUE_W}else{VALUE_W}-20.0}
+/// A click left of the value's center steps back, as the left arrow does.
+pub fn click_dir(page:usize,row:usize,x:f32)->i32 {let a=value_arrow_x(page,row);if x>=a-50.0&&x<a+20.0{-1}else{1}}
+fn step_wrap(v:usize,n:usize,dir:i32)->usize {(v as i32+dir).rem_euclid(n as i32) as usize}
+// Interface page rows that the runtime handles, because they act on theme files.
+pub const THEME_ROW:usize=3;
+pub const FOLDER_ROW:usize=4;
+pub const INTERFACE_RESET_ROW:usize=5;
 pub fn title(page:usize)->&'static str {match page {1=>tr("Controls","Controles"),2=>tr("Notifications","Notificações"),3=>tr("Interface","Interface"),4=>tr("Gameplay","Jogabilidade"),_=>tr("Settings","Configurações")}}
 impl Preferences {
     pub fn change_page(&mut self,page:usize,row:usize,dir:i32) {
@@ -217,8 +287,11 @@ impl Preferences {
             (1,6)=>{self.ps_prompts=!self.ps_prompts;},
             (1,7)=>{let mut next=*self;next.controller=if self.controller==0{GUIDE}else{0};if next.shortcuts_valid(){*self=next;}},
             (1,8)=>{let d=Self::default();self.controller=d.controller;self.shortcut=d.shortcut;self.settings_pad=d.settings_pad;self.settings_key=d.settings_key;self.achievements_pad=d.achievements_pad;self.achievements_key=d.achievements_key;self.ps_prompts=false;},
-            (2,4)=>{self.notifications=true;self.sound=true;self.volume=4;},
-            (3,2)=>{self.scale=5;self.opacity=4;},
+            (2,6)=>{let d=Self::default();self.notifications=true;self.sound=true;self.volume=4;self.corner=d.corner;self.duration=d.duration;},
+            (2,4)=>self.corner=step_wrap(self.corner,CORNERS.len(),dir),
+            (2,5)=>self.duration=(self.duration as i32+dir).clamp(0,DURATIONS.len() as i32-1) as usize,
+            (3,2)=>self.right_side = !self.right_side,
+            (3,5)=>{self.scale=5;self.opacity=4;self.right_side=false;},
             (4,1)=>self.pause=true,
             (2,0..=2)=>self.change(1,row+1,dir),
             (3,0..=1)=>self.change(2,row,dir),
@@ -231,7 +304,7 @@ impl Preferences {
     #[test] fn roundtrip(){let mut p=Preferences::default(); for i in 0..5 {p.shortcut=LEGACY[i];p.volume=i;p.opacity=i;assert_eq!(Preferences::unpack(p.pack()),Some(p));}assert!(Preferences::unpack(0).is_none());}
     #[test] fn legacy(){let n=0x4d010000u64|15|(1<<4)|(4<<7)|(5<<10)|(4<<13);let p=Preferences::unpack(n).unwrap();assert_eq!(p.shortcut,CTRL|0x7b);assert_eq!(p.scale,5);assert!(p.pause);}
     #[test] fn shortcuts(){assert!(valid_shortcut(CTRL|0x7b));assert!(valid_shortcut(0x78));assert!(valid_shortcut(CTRL|SHIFT|0x4b));assert!(!valid_shortcut(ALT|0x73));assert!(!valid_shortcut(CTRL|SHIFT|ALT|0x77));assert!(!valid_shortcut(0x75));assert_eq!(shortcut_name(CTRL|0x7b),"Ctrl + F12");assert!(shortcut_held(CTRL|0x7b,CTRL,false,|k|k==0x7b));}
-    #[test] fn hierarchical_mapping(){let mut p=Preferences::default();p.change_page(1,1,1);assert_eq!(p.shortcut,DEFAULT_SHORTCUT);p.change_page(2,0,1);assert!(!p.notifications);p.change_page(4,0,1);assert!(!p.pause);let old=p;p.change_page(0,4,1);p.change_page(2,3,1);assert_eq!(p,old);assert_eq!(page_rows(0),4);assert_eq!(page_rows(2),5);}
+    #[test] fn hierarchical_mapping(){let mut p=Preferences::default();p.change_page(1,1,1);assert_eq!(p.shortcut,DEFAULT_SHORTCUT);p.change_page(2,0,1);assert!(!p.notifications);p.change_page(4,0,1);assert!(!p.pause);let old=p;p.change_page(0,4,1);p.change_page(2,3,1);assert_eq!(p,old);assert_eq!(page_rows(0),4);assert_eq!(page_rows(2),7);assert_eq!(page_rows(3),6);}
     #[test] fn controller_capture() {let mut c=PadCapture::default();assert_eq!(c.sample([0x1000,0,0,0]),PadResult::Wait);c.sample([0;4]);c.sample([0x100,0x200,0,0]);c.sample([0x300,0,0,0]);assert_eq!(c.sample([0;4]),PadResult::Save(0x300));assert!(!controller_edge(0x300,[0x100,0x200,0,0],[0;4]));assert!(!controller_edge(0,[0;4],[0;4]));assert_eq!(effective_controller(GUIDE,false),0);assert_eq!(effective_controller(0,false),0);}
     #[test] fn v2_migration_and_v3(){let legacy=0x4e000000u64|1|2|4|8|(4<<4)|(5<<7)|(4<<10)|((DEFAULT_SHORTCUT as u64)<<13);let mut p=Preferences::unpack(legacy).unwrap();assert_eq!(p.controller,GUIDE);assert_eq!(Preferences::unpack(legacy&!1).unwrap().controller,0);p.controller=0x300;assert_eq!(Preferences::unpack(p.pack()),Some(p));}
     #[test] fn nav_bindings(){let mut p=Preferences::default();assert!(p.shortcuts_valid());p.settings_key=CTRL|0x7b;p.settings_pad=0x4000;p.ps_prompts=true;assert_eq!(Preferences::unpack_v5(p.pack_v5()),Some(p));p.shortcut=p.settings_key;assert!(!p.shortcuts_valid());p.shortcut=DEFAULT_SHORTCUT;p.settings_pad=GUIDE;assert!(!p.shortcuts_valid());p.settings_pad=0x300;assert!(!p.shortcuts_valid());p.settings_pad=0x200;p.controller=0;assert!(p.shortcuts_valid());}
@@ -243,6 +316,24 @@ impl Preferences {
             if row+1<page_rows(page){assert!(y+row_height(page,row)<=row_top(page,row+1));}
         }assert!(rows_end(page)<1000.0);}
         for group in 0..3 {assert_eq!(row_at(1,ROW_Y+group as f32*110.0+10.0),None);}
+    }
+    #[test] fn layout_rows_and_storage(){
+        let mut p=Preferences::default();
+        assert_eq!((p.notification_corner(),p.notification_seconds(),p.right_side),(Corner::TopRight,4.5,false));
+        p.change_page(2,4,-1);assert_eq!(p.notification_corner(),Corner::TopLeft);
+        p.change_page(2,4,1);p.change_page(2,4,1);assert_eq!(p.notification_corner(),Corner::BottomRight);
+        for _ in 0..9 {p.change_page(2,5,1);}assert_eq!(p.notification_seconds(),15.0);
+        p.change_page(3,2,1);assert!(p.right_side);
+        let q=Preferences::default().with_layout(Some(p.pack_layout()));
+        assert_eq!((q.right_side,q.corner,q.duration),(p.right_side,p.corner,p.duration));
+        // Unknown or out-of-range layout values keep the defaults.
+        assert_eq!(Preferences::default().with_layout(Some(0x4c31_0000_0000_00f0)),Preferences::default());
+        assert_eq!(Preferences::default().with_layout(Some(1)),Preferences::default());
+        p.change_page(2,6,1);assert_eq!((p.corner,p.duration),(0,DEFAULT_DURATION));assert!(p.right_side);
+        p.change_page(3,INTERFACE_RESET_ROW,1);assert!(!p.right_side);
+        // The test notification and theme rows change no preference.
+        let old=p;p.change_page(2,3,1);p.change_page(3,THEME_ROW,1);p.change_page(3,FOLDER_ROW,1);assert_eq!(p,old);
+        assert_eq!((click_dir(2,0,240.0),click_dir(2,0,300.0),click_dir(3,THEME_ROW,170.0),click_dir(3,THEME_ROW,260.0)),(-1,1,-1,1));
     }
     #[test] fn bounds_and_reset(){let mut p=Preferences::default();p.change(2,0,1);assert_eq!(p.scale,5);p.change(1,4,1);assert_eq!(p,Preferences::default());}
 }

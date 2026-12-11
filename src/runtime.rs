@@ -452,8 +452,48 @@ mod native_pause_tests {
 }
 
 const TOAST_IN: f32 = 0.18;
-const TOAST_HOLD: f32 = 4.5;
 const TOAST_OUT: f32 = 0.22;
+
+/// Top-left of a `w` x `h` toast in `area`, `margin` in from the edges of `corner`. The caller
+/// checks that the toast fits in `area`.
+fn toast_origin(area: RECT, w: i32, h: i32, margin: i32, corner: crate::settings::Corner) -> (i32, i32) {
+    use crate::settings::Corner;
+    let right = matches!(corner, Corner::TopRight | Corner::BottomRight);
+    let bottom = matches!(corner, Corner::BottomLeft | Corner::BottomRight);
+    let x = if right { (area.right-w-margin).max(area.left) } else { (area.left+margin).min(area.right-w) };
+    let y = if bottom { (area.bottom-h-margin).max(area.top) } else { (area.top+margin).min(area.bottom-h) };
+    (x, y)
+}
+
+/// The client area that a toast uses: without the open panel, if the toast still fits there.
+fn toast_area(client: RECT, panel_w: i32, right_side: bool, toast_w: i32) -> RECT {
+    let mut area = client;
+    if right_side { area.right -= panel_w } else { area.left += panel_w }
+    if area.right - area.left >= toast_w { area } else { client }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::settings::Corner;
+    #[test]
+    fn toasts_go_to_the_corner_and_avoid_the_open_panel() {
+        let r = RECT { left: 100, top: 50, right: 1700, bottom: 950 };
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::TopRight), (1256, 74));
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::TopLeft), (124, 74));
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::BottomLeft), (124, 834));
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::BottomRight), (1256, 834));
+        // A margin larger than the room left keeps the toast inside the area.
+        let small = RECT { left: 0, top: 0, right: 430, bottom: 100 };
+        assert_eq!(toast_origin(small, 420, 92, 24, Corner::BottomRight), (0, 0));
+        assert_eq!(toast_origin(small, 420, 92, 24, Corner::TopLeft), (10, 8));
+        // The open panel's side is left out, unless the toast would not fit next to it.
+        assert_eq!(toast_area(r, 344, false, 420), RECT { left: 444, ..r });
+        assert_eq!(toast_area(r, 344, true, 420), RECT { right: 1356, ..r });
+        assert_eq!(toast_area(r, 1300, false, 420), r);
+        assert_eq!(toast_area(r, 0, true, 420), r);
+    }
+}
 
 fn ui(rx: Receiver<(u32, u32)>) {
     log("MERITLINE 1.1.0 PREVIEW 10 GAME LOCALIZATION: startup");
@@ -487,7 +527,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let mut game: HANDLE = std::ptr::null_mut();
     let mut last_find = Instant::now() - Duration::from_secs(10);
     let mut queue: std::collections::VecDeque<(usize,bool)> = Default::default();
-    let mut toast: Option<(Canvas, Instant, f32)> = None;
+    let mut toast: Option<(Canvas, Instant, f32, f32)> = None; // canvas, start, scale, seconds held
     let mut list_open = false;
     let mut was_open = false;
     let mut release_deadline: Option<Instant> = None;
@@ -499,6 +539,9 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let mut settings_page = 0usize;
     let mut settings_row = 0usize;
     log(&format!("settings loaded: {prefs:?}"));
+    let mut themes = crate::theme_store::Themes::open(&state::dir(), crate::settings::load_theme());
+    let mut theme_folder_error = false;
+    let mut last_theme_poll = Instant::now();
     let mut list_page = 0usize;
     let mut list_dirty = false;
     let mut last_list_rect: Option<(i32,i32,i32,i32)> = None;
@@ -545,6 +588,11 @@ fn ui(rx: Receiver<(u32, u32)>) {
             }
             // A temporary read failure during a profile write does not erase the last known language.
             if let Some((l,_))=reading { if l != crate::locale::Locale::Unknown && l != crate::locale::active() { crate::locale::set(l); list_dirty = true; } }
+        }
+        // Saved changes to the active theme file show while the game runs.
+        if last_theme_poll.elapsed() >= Duration::from_secs(1) {
+            last_theme_poll = Instant::now();
+            if themes.refresh() { list_dirty = true; }
         }
         if last_stats.elapsed() >= Duration::from_secs(30) {
             last_stats = Instant::now();
@@ -619,6 +667,9 @@ fn ui(rx: Receiver<(u32, u32)>) {
         let achievements_pressed=focused&&achievements_held&&!prev_achievements_key;
         let achievements_pad_pressed=pad_down(cfg::settings_pad_available(prefs.achievements_pad,pad.guide_available));
         let mut preview_requested=false;
+        // A settings row to apply: (page, row, direction). Theme rows act on files, so they
+        // are applied here instead of in Preferences::change_page.
+        let mut apply:Option<(usize,usize,i32)>=None;
         let before_prefs=prefs;
         let mouse = MOUSE_CLICK.swap(0,Ordering::Relaxed);
         let clicked = if focused && list_open && mouse != 0 {
@@ -687,7 +738,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                             } else if settings_page==1&&(row<6&&row%2==0) {capture_settings=row/2;pad_capture=Some((Instant::now(),cfg::PadCapture::default()));capture_error=false;}
                             else if settings_page==1&&(row<6&&row%2==1) {capture_settings=row/2;capture=Some((Instant::now(),false,None));capture_error=false;}
                             else if settings_page==2&&row==3 {preview_requested=true;}
-                            else {prefs.change_page(settings_page,row,if x<250.0&&x>=180.0 {-1}else{1});}
+                            else {apply=Some((settings_page,row,cfg::click_dir(settings_page,row,x)));}
                             list_dirty=true;
                         }
                     }
@@ -707,12 +758,36 @@ fn ui(rx: Receiver<(u32, u32)>) {
                         if settings_row==6||pressed(13)||pad_down(0x1000){prefs.change_page(1,settings_row,1);}
                     } else if settings_page==2&&settings_row==3 {
                         if pressed(13)||pad_down(0x1000){preview_requested=true;}
-                    } else {prefs.change_page(settings_page,settings_row,if left{-1}else{1});}
+                    } else if settings_page==3&&settings_row==cfg::FOLDER_ROW {
+                        if pressed(13)||pad_down(0x1000){apply=Some((settings_page,settings_row,1));}
+                    } else {apply=Some((settings_page,settings_row,if left{-1}else{1}));}
                     list_dirty=true;
                 }
             } else if pad_down(0x2000)||(pressed(16)&&input_lock::installed()) {list_open=false;list_dirty=true;}
             else if (pressed(1)||pressed(9)||pressed(11)||pad_down(0x4)||pad_down(0x1))&&list_page>0 {list_page-=1;list_dirty=true;}
             else if (pressed(2)||pressed(10)||pressed(12)||pad_down(0x8)||pad_down(0x2))&&list_page+1<draw::pages() {list_page+=1;list_dirty=true;}
+        }
+        if let Some((page,row,dir))=apply {
+            match (page,row) {
+                (3,cfg::THEME_ROW)|(3,cfg::INTERFACE_RESET_ROW) => {
+                    if row==cfg::THEME_ROW {themes.step(dir);} else {themes.select(None); prefs.change_page(page,row,dir);}
+                    prefs_saved=crate::settings::save_theme(themes.selection());
+                    log(&format!("theme selected: {:?}; registry saved={prefs_saved}",themes.selection()));
+                }
+                (3,cfg::FOLDER_ROW) => {
+                    theme_folder_error=match crate::theme_store::prepare_folder(&state::dir()) {
+                        Ok(dir)=>{
+                            // A result above 32 is success.
+                            let code=unsafe {ShellExecuteW(std::ptr::null_mut(),wide("open").as_ptr(),wide(&dir.to_string_lossy()).as_ptr(),std::ptr::null(),std::ptr::null(),1)} as isize;
+                            log(&format!("themes folder open: {} result={code}",dir.display()));
+                            code<=32
+                        }
+                        Err(e)=>{log(&format!("themes folder unavailable: {e}"));true}
+                    };
+                }
+                _ => prefs.change_page(page,row,dir),
+            }
+            list_dirty=true;
         }
         if prefs != before_prefs {
             prefs_saved=prefs.save(); list_dirty=true;
@@ -750,10 +825,11 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 let (base, height) = draw::drawer_geometry(cw,ch);
                 let s = base*prefs.scale_pct() as f32/100.0;
                 log(&format!("menu render begin: page={list_page} scale={s}"));
-                let canvas=if settings_open {draw::preferences(&prefs,settings_page,settings_row,s,height,prefs_saved,capture.map(|(_,_,pending)|pending),pad_capture.map(|(_,c)|c.pending),capture_error,capture_settings,controller_hint,input_lock::installed())} else {draw::list_with_hint(&progress,&icons,list_page,s,height,controller_hint,&prefs)};
+                let rows=draw::ThemeRow{name:&themes.theme().name,file:themes.name(),folder_error:theme_folder_error};
+                let canvas=if settings_open {draw::preferences(&prefs,settings_page,settings_row,s,height,prefs_saved,capture.map(|(_,_,pending)|pending),pad_capture.map(|(_,c)|c.pending),capture_error,capture_settings,controller_hint,input_lock::installed(),themes.theme(),&rows)} else {draw::list_with_hint(&progress,&icons,list_page,s,height,controller_hint,&prefs,themes.theme())};
                 if let Some(c) = canvas {
                     log("menu render OK; presenting");
-                    let x = r.left;
+                    let x = if prefs.right_side { (r.right-c.w).max(r.left) } else { r.left };
                     let y = r.top;
                     let ok = layer(list_win, &c, x, y, (255*prefs.opacity_pct()/100) as u8);
                     log(&format!("menu present result={ok}"));
@@ -785,7 +861,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
             if !game_focused(game){list_open=false;}
         }
         if !list_open && was_open {
-            capture=None;pad_capture=None;capture_error=false;settings_open=false;
+            capture=None;pad_capture=None;capture_error=false;settings_open=false;theme_folder_error=false;
             // Let the host see the entire native resume transaction, not just
             // Escape keydown. Only resume a pause confirmed to belong to us.
             input_lock::set(std::ptr::null_mut());
@@ -814,24 +890,26 @@ fn ui(rx: Receiver<(u32, u32)>) {
             if let (true, Some((id,preview)), Some(r)) = (focused, queue.front().copied(), rect) {
                 queue.pop_front();
                 let s = draw::fit_scale((r.right-r.left) as f32,(r.bottom-r.top) as f32,draw::TOAST_W,draw::TOAST_H);
-                if let Some(c) = draw::toast_with_preview(id, icons.get(id).and_then(|i| i.as_ref()), s,preview) {
+                if let Some(c) = draw::toast_with_preview(id, icons.get(id).and_then(|i| i.as_ref()), s,preview,themes.theme()) {
                     log(&format!("toast queued: id={}",id+1));
-                    toast = Some((c, Instant::now(), s));
+                    toast = Some((c, Instant::now(), s, prefs.notification_seconds()));
                     toast_last_frame = None;
                     if prefs.sound && prefs.volume>0 { unsafe { PlaySoundW(sound_w[prefs.volume].as_ptr(), std::ptr::null_mut(), 0x4 | 0x1 | 0x2) }; }
                 } else { log("toast render unavailable; progress preserved"); }
             }
         }
-        if let Some((c, t0, s)) = &toast {
-            let t = t0.elapsed().as_secs_f32();
-            let linear = if t < TOAST_IN { t / TOAST_IN } else if t < TOAST_IN + TOAST_HOLD { 1.0 } else { 1.0 - (t - TOAST_IN - TOAST_HOLD) / TOAST_OUT };
+        if let Some((c, t0, s, hold)) = &toast {
+            let (t, hold) = (t0.elapsed().as_secs_f32(), *hold);
+            let linear = if t < TOAST_IN { t / TOAST_IN } else if t < TOAST_IN + hold { 1.0 } else { 1.0 - (t - TOAST_IN - hold) / TOAST_OUT };
             let v = linear.clamp(0.0,1.0);
             let a = v*v*(3.0-2.0*v); // subtle opacity fade only
             match rect {
-                Some(r) if focused && c.w <= r.right-r.left && c.h <= r.bottom-r.top && t < TOAST_IN + TOAST_HOLD + TOAST_OUT => {
+                Some(r) if focused && c.w <= r.right-r.left && c.h <= r.bottom-r.top && t < TOAST_IN + hold + TOAST_OUT => {
                     let margin = (24.0*s).round() as i32;
-                    let x = (r.right-c.w-margin).max(r.left).min(r.right-c.w);
-                    let y = (r.top+margin).min(r.bottom-c.h);
+                    let (cw, ch) = ((r.right-r.left) as f32, (r.bottom-r.top) as f32);
+                    let panel_w = if list_open { (draw::PANEL_W*draw::drawer_geometry(cw,ch).0*prefs.scale_pct() as f32/100.0).round() as i32 } else { 0 };
+                    let area = toast_area(r, panel_w, prefs.right_side, c.w);
+                    let (x, y) = toast_origin(area, c.w, c.h, margin, prefs.notification_corner());
                     let frame = (x,y,((a*255.0) as u8).max(1));
                     // During the hold, don't upload the same unchanged bitmap at 60 FPS.
                     if toast_last_frame != Some(frame) {
