@@ -14,7 +14,8 @@ Meritline brings real-time achievement tracking, native controller navigation, u
 
 No external launcher. No additional application. Just play.
 
-<img width="1849" height="1001" alt="image" src="https://github.com/user-attachments/assets/9cba3142-9176-4d1a-adc0-67b8790d3cc8" />
+<img width="1600" height="866" alt="image" src="https://github.com/user-attachments/assets/c6b2cf89-bc74-4233-a7cb-840d66875708" />
+
 
 ---
 
