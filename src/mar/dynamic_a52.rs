@@ -32,9 +32,16 @@ unsafe fn mar52_extent(host:&Image,p:usize)->Option<Vec<u8>>{
     if host.base.checked_add(a)!=Some(p)||n==0||n>16384||!clancy_owned(host,p,n){return None;}
     // One bounded read instead of a syscall for each byte of the function.
     let mut bytes=vec![0u8;n];
-    let mut got=0usize;
-    let ok=ReadProcessMemory(GetCurrentProcess(),p as *const c_void,bytes.as_mut_ptr().cast(),n,&mut got);
-    (ok!=0 && got==n).then_some(bytes)
+    #[cfg(windows)]
+    {
+        let mut got=0usize;
+        let ok=ReadProcessMemory(GetCurrentProcess(),p as *const c_void,bytes.as_mut_ptr().cast(),n,&mut got);
+        (ok!=0 && got==n).then_some(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::linux_runtime::platform_read(p,&mut bytes).then_some(bytes)
+    }
 }
 // Follow direct calls from the stock deleting destructor, not a release RVA.
 unsafe fn mar52_release(guest:&Image,host:&Image,root:usize)->Vec<Vec<usize>>{
@@ -567,6 +574,8 @@ mod mar766 {
         let mut out=[0u8;32];
         unsafe {(!SHA256(data.as_ptr(),data.len(),out.as_mut_ptr()).is_null()).then_some(out)}
     }
+    #[cfg(all(not(test),not(windows)))]
+    fn digest(_data:&[u8])->Option<[u8;32]>{ None }
     #[cfg(test)]
     #[test]
     fn provider_and_boundaries(){

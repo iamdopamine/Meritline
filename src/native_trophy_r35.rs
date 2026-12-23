@@ -1,4 +1,7 @@
+#[cfg(windows)]
 use crate::runtime::protection;
+#[cfg(not(windows))]
+fn protection(_addr: usize, _len: usize) -> Option<u32> { None }
 // Native texture allocation pilot for the R28D-audited Vodka image.
 // Only two newly allocated textures. No dictionary, stock texture or render hook writes.
 use super::*;
@@ -787,7 +790,7 @@ static MAR76523_SEEN: Mutex<Vec<(usize,u32)>>=Mutex::new(Vec::new());
 fn mar76523_trace(callback:&str,bit:usize){
     let expected=MAR76523_EXPECTED.load(O);
     if expected==0{return;}
-    let tid=unsafe{GetCurrentThreadId()};
+    let tid=current_thread_id();
     if let Ok(mut seen)=MAR76523_SEEN.try_lock(){
         if seen.len()<128 && !seen.contains(&(bit,tid)){
             seen.push((bit,tid));
@@ -825,7 +828,7 @@ pub(super) fn mar76521_dispatch(base:usize,callback:&str,bit:usize){
     if base==0{return;}
     static SEEN:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
     if SEEN.fetch_or(bit,O)&bit==0 && mar61_guard_path().is_some_and(|p|p.with_file_name("MAR765-SHADOW.enabled").is_file()){
-        log(&format!("PAUSE06 MAR3 A76525 DISPATCH callback={callback} active=true tid={}",unsafe{GetCurrentThreadId()}));
+        log(&format!("PAUSE06 MAR3 A76525 DISPATCH callback={callback} active=true tid={}",current_thread_id()));
     }
     mar76521_poll(base,callback,bit);
 }
@@ -835,7 +838,7 @@ pub(super) fn mar76522_recurring(base:usize,callback:&str,bit:usize){
 fn mar7652_poll(base:usize){mar76521_poll(base,"legacy",4);}
 fn mar76521_poll(base:usize,callback:&str,bit:usize){
     mar76523_trace(callback,bit);
-    let tid=unsafe{GetCurrentThreadId()};
+    let tid=current_thread_id();
     if !MAR76523_PENDING.load(O){
         if let Some(&(b,authorized,expected))=MAR76524_CONTEXT.get(){
             if base==b && tid==expected && MAR76524_RETRY.load(O) && MAR76523_REFRESH.load(O)<2
@@ -878,7 +881,7 @@ fn mar76521_poll(base:usize,callback:&str,bit:usize){
     }
 }
 unsafe fn mar7652_validate(base:usize,e:&Mar7652Evidence,preallocation:bool)->Result<(), &'static str>{
-    if GetCurrentThreadId()!=e.ui_thread{return Err("wrong_thread");}
+    if current_thread_id()!=e.ui_thread{return Err("wrong_thread");}
     if base!=e.base||e.created.elapsed()>std::time::Duration::from_secs(60){return Err("session_or_expired");}
     if !mar61_guard_path().is_some_and(|p|!p.exists()){return Err("allocation_pending_or_path");}
     let image=images().into_iter().find(|m|m.base==base&&m.size==e.size).ok_or("image_identity")?;
@@ -1047,7 +1050,7 @@ pub(super) unsafe fn ensure(base: usize, ui_thread: u32) {
         log("PAUSE06 MAR3 A760 CONTRACT rejected");
         if adaptive || matches!(route,"a766_exact_family"|"a767_data_relocated"){return;}
     }
-    if stock_snapshot(base).as_ref()!=Some(&stock)||GetCurrentThreadId()!=ui_thread{fail("final stock or thread changed");return;}
+    if stock_snapshot(base).as_ref()!=Some(&stock)||current_thread_id()!=ui_thread{fail("final stock or thread changed");return;}
     if automatic && !mar61_begin() { fail("A61 crash guard or disabled"); return; }
     log(&format!("PAUSE06 MAR3 A73 route={} authorization_ms={}",route,probe_start.elapsed().as_millis()));
     mar_report("pending", "factory candidate; allocation in progress");

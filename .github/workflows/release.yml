@@ -1,0 +1,199 @@
+name: Release Draft
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag override (defaults to v<version> from Cargo.toml)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows DLL
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows DLL and release notices
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -SkipInstall
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify Windows release outputs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @(
+            'Achievements.dll',
+            'Achievements.dll.sha256',
+            'LICENSE-MinHook.txt',
+            'LICENSE-OpenSans.txt',
+            'NOTICE-OpenSans.txt',
+            'OFL-Montserrat.txt',
+            'OFL-Oswald.txt',
+            'release-tag.txt'
+          )
+          foreach ($file in $expected) {
+            $path = Join-Path 'dist' $file
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing expected Windows release asset: $path"
+            }
+          }
+
+      - name: Upload Windows release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            dist/Achievements.dll
+            dist/Achievements.dll.sha256
+            dist/LICENSE-MinHook.txt
+            dist/LICENSE-OpenSans.txt
+            dist/NOTICE-OpenSans.txt
+            dist/OFL-Montserrat.txt
+            dist/OFL-Oswald.txt
+            dist/release-tag.txt
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux SO
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (x86_64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux shared library
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu --lib
+
+      - name: Verify exported PengVIn entry symbol
+        run: |
+          set -euo pipefail
+          SO_PATH="target/x86_64-unknown-linux-gnu/release/libachievements.so"
+          test -f "$SO_PATH"
+          nm -D "$SO_PATH" | grep -q 'pengvin_mod_entry'
+
+      - name: Stage Linux release assets and SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p dist-linux
+          cp target/x86_64-unknown-linux-gnu/release/libachievements.so dist-linux/libachievements.so
+          (cd dist-linux && sha256sum libachievements.so > libachievements.so.sha256)
+          cat dist-linux/libachievements.so.sha256
+
+      - name: Upload Linux release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: |
+            dist-linux/libachievements.so
+            dist-linux/libachievements.so.sha256
+          if-no-files-found: error
+
+  create-draft-release:
+    name: Create Draft Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-linux]
+    steps:
+      - name: Download Windows release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Download Linux release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-assets
+          path: release-assets
+
+      - name: Create or update draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          FILE_TAG="$(tr -d '\r\n' < release-assets/release-tag.txt)"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$FILE_TAG"
+          fi
+
+          if [ "$TAG" != "$FILE_TAG" ]; then
+            echo "Error: release tag '$TAG' does not match Cargo.toml version tag '$FILE_TAG'." >&2
+            exit 1
+          fi
+
+          ASSETS=(
+            "release-assets/Achievements.dll"
+            "release-assets/Achievements.dll.sha256"
+            "release-assets/libachievements.so"
+            "release-assets/libachievements.so.sha256"
+            "release-assets/LICENSE-MinHook.txt"
+            "release-assets/LICENSE-OpenSans.txt"
+            "release-assets/NOTICE-OpenSans.txt"
+            "release-assets/OFL-Montserrat.txt"
+            "release-assets/OFL-Oswald.txt"
+            "release-assets/release-tag.txt"
+          )
+
+          for asset in "${ASSETS[@]}"; do
+            test -f "$asset"
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$TAG" --json isDraft -q '.isDraft')"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Error: release '$TAG' already exists and is not a draft." >&2
+              exit 1
+            fi
+            echo "Updating existing draft release $TAG..."
+            gh release upload "$TAG" --clobber "${ASSETS[@]}"
+          else
+            echo "Creating draft release $TAG..."
+            gh release create "$TAG" \
+              --draft \
+              --target "$TARGET_SHA" \
+              --title "Meritline $TAG" \
+              --generate-notes \
+              "${ASSETS[@]}"
+          fi

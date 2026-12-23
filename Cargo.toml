@@ -15,5 +15,5 @@ panic = "abort"
 [features]
 diagnostic-no-input-lock = []
 
-[target."cfg(windows)".dependencies]
+[dependencies]
 iced-x86 = "=1.21.0"
