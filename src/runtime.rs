@@ -470,10 +470,13 @@ fn ui(rx: Receiver<(u32, u32)>) {
 
     let path = state::file();
     let first_run = !path.exists();
-    let mut progress = std::fs::read_to_string(&path).map(|t| Progress::from_text(&t)).unwrap_or_else(|_| Progress::new());
+    let (mut progress, mut unread) = match Progress::load(&path) {
+        Ok(p) => (p, false),
+        Err(e) => { log(&format!("progress unreadable: {e}; file kept, merged before the next save")); (Progress::new(), true) }
+    };
     let (n, score) = progress.unlocked();
     log(&format!("loaded {n} unlocked, {score} G{}", if first_run { " (first run: no prior local progress; origin of events not yet known)" } else { "" }));
-    let mut save_pending = false;
+    let mut save_pending = unread; // retry the read, then merge
     let mut save_retry = Instant::now();
     // Keep every asynchronous SND_MEMORY buffer alive for the entire UI thread.
     let sound_w: [Vec<u16>;5] = std::array::from_fn(|i| chime(i as f32/4.0).chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect());
@@ -621,12 +624,8 @@ fn ui(rx: Receiver<(u32, u32)>) {
         }
         if changed { save_pending = true; list_dirty = true; }
         if save_pending && Instant::now() >= save_retry {
-            let tmp = path.with_extension("tmp");
-            let result = std::fs::create_dir_all(state::dir())
-                .and_then(|_| std::fs::write(&tmp, progress.to_text()))
-                .and_then(|_| std::fs::rename(&tmp, &path));
-            match result {
-                Ok(()) => { save_pending = false; log("progress saved"); }
+            match progress.save(&path, &mut unread) {
+                Ok(()) => { save_pending = false; list_dirty = true; log("progress saved"); }
                 Err(e) => { log(&format!("progress save failed: {e}; retry in 5s")); save_retry = Instant::now() + Duration::from_secs(5); }
             }
         }
