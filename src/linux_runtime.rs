@@ -735,7 +735,8 @@ impl AppState {
             let key_held = self.key((self.prefs.shortcut & 255) as i32)
                 || self.key((self.prefs.settings_key & 255) as i32)
                 || self.key((self.prefs.achievements_key & 255) as i32)
-                || self.key(0x1b);
+                || self.key(0x1b)
+                || self.key(0x08);
             if !pad_held && !key_held || Instant::now() >= deadline {
                 self.release_deadline = None;
             } else {
