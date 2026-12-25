@@ -421,6 +421,7 @@ struct ActiveToast {
 struct AppState {
     rx: Receiver<(u32, u32)>,
     progress_path: PathBuf,
+    progress_unread: bool,
     progress: Progress,
     save_pending: bool,
     save_retry: Instant,
@@ -473,9 +474,15 @@ impl AppState {
         let dir = state::dir();
         let progress_path = state::file();
         let first_run = !progress_path.exists();
-        let progress = std::fs::read_to_string(&progress_path)
-            .map(|t| Progress::from_text(&t))
-            .unwrap_or_else(|_| Progress::new());
+        let (progress, progress_unread) = match Progress::load(&progress_path) {
+            Ok(p) => (p, false),
+            Err(e) => {
+                log(&format!(
+                    "progress unreadable: {e}; file kept, merged before the next save"
+                ));
+                (Progress::new(), true)
+            }
+        };
         let (n, score) = progress.unlocked();
         log(&format!(
             "loaded {n} unlocked, {score} G{}",
@@ -496,8 +503,9 @@ impl AppState {
         Self {
             rx,
             progress_path,
+            progress_unread,
             progress,
-            save_pending: false,
+            save_pending: progress_unread,
             save_retry: Instant::now(),
             icons_raw,
             icons_loaded: [false; COUNT],
@@ -552,11 +560,10 @@ impl AppState {
     }
 
     fn save_progress_now(&mut self) {
-        let tmp = self.progress_path.with_extension("tmp");
-        let res = std::fs::create_dir_all(state::dir())
-            .and_then(|_| std::fs::write(&tmp, self.progress.to_text()))
-            .and_then(|_| std::fs::rename(&tmp, &self.progress_path));
-        match res {
+        match self
+            .progress
+            .save(&self.progress_path, &mut self.progress_unread)
+        {
             Ok(()) => {
                 self.save_pending = false;
                 log("progress saved");

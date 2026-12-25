@@ -1,6 +1,6 @@
 //! Meritline progress persistence and event decoding. The on-disk text format is
 //! kept compatible with prior releases so existing player progress is retained.
-use std::{fmt::Write, path::PathBuf};
+use std::{fmt::Write, path::{Path, PathBuf}};
 
 pub const COUNT: usize = crate::data::LIST.len();
 
@@ -54,6 +54,29 @@ impl Progress {
             }
         }
         result
+    }
+    /// A missing file is a first run. Any other read error is returned, so the
+    /// caller does not mistake an existing file for an empty one.
+    pub fn load(path:&Path) -> std::io::Result<Self> {
+        match std::fs::read(path) {
+            // One damaged byte must only cost its own row.
+            Ok(bytes)=>Ok(Self::from_text(&String::from_utf8_lossy(&bytes))),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Self::new()),
+            Err(e)=>Err(e),
+        }
+    }
+    /// Saves the progress. While `unread` is set, the file on disk could not be
+    /// read yet: it is read and merged first, and never overwritten before that.
+    pub fn save(&mut self, path:&Path, unread:&mut bool) -> std::io::Result<()> {
+        if *unread {
+            let stored=Self::load(path)?;
+            *self=Self::from_text(&(self.to_text()+&stored.to_text()));
+            *unread=false;
+        }
+        if let Some(folder)=path.parent() {std::fs::create_dir_all(folder)?;}
+        let tmp=path.with_extension("tmp");
+        std::fs::write(&tmp,self.to_text())?;
+        std::fs::rename(&tmp,path)
     }
 }
 #[path="storage.rs"]
@@ -178,6 +201,35 @@ pub fn parse_update(body:&str)->Vec<(u32,u32)>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn temp_folder(name:&str)->PathBuf{let d=std::env::temp_dir().join(format!("meritline-{name}-{}",std::process::id()));let _=std::fs::remove_dir_all(&d);std::fs::create_dir_all(&d).unwrap();d}
+    #[test]fn missing_file_is_a_first_run(){
+        let d=temp_folder("missing");let path=d.join("progress.txt");
+        let mut p=Progress::load(&path).unwrap();assert_eq!(p.unlocked().0,0);
+        p.apply(1,100,5);p.save(&path,&mut false).unwrap();
+        assert_eq!(Progress::load(&path).unwrap().items,p.items);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn damaged_byte_keeps_the_other_rows(){
+        let d=temp_folder("damaged");let path=d.join("progress.txt");
+        std::fs::write(&path,b"1 100 123\n2 \xff 9\n34 74 0\n").unwrap();
+        let p=Progress::load(&path).unwrap();
+        assert_eq!((p.items[0].unlocked_at,p.items[1],p.items[33].pct),(123,Entry::default(),74));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn unread_file_is_merged_and_never_overwritten(){
+        let d=temp_folder("unread");let path=d.join("progress.txt");
+        // A folder at this path gives a read error other than "not found".
+        std::fs::create_dir(&path).unwrap();
+        assert!(Progress::load(&path).is_err());
+        let mut p=Progress::new();let mut unread=true;p.apply(2,100,50);
+        assert!(p.save(&path,&mut unread).is_err());assert!(unread&&path.is_dir());
+        // Once readable again, the stored rows and the new one are both kept.
+        std::fs::remove_dir(&path).unwrap();std::fs::write(&path,"1 100 123\n2 40 0\n").unwrap();
+        p.save(&path,&mut unread).unwrap();assert!(!unread);
+        let stored=Progress::load(&path).unwrap();
+        assert_eq!((stored.items[0].unlocked_at,stored.items[1]),(123,Entry{pct:100,unlocked_at:50}));
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]fn preserves_legacy_progress(){let original="# id percent unlocked_unix\n1 100 123\n34 74 0\n";let mut p=Progress::from_text(original);assert_eq!(p.to_text(),original);assert!(!p.apply(34,20,55));assert!(p.apply(34,100,456));assert!(!p.apply(34,100,500));assert_eq!(p.items[33].unlocked_at,456);assert_eq!(Progress::from_text(&p.to_text()).items,p.items);}
     #[test]fn valid_events(){assert_eq!(parse_update(r#"{"achievements":[{"percentComplete":74,"id":"34"},{"id":1,"percentComplete":"100"}],"action":"progressUpdate"}"#),vec![(34,74),(1,100)]);}
     #[test]fn invalid_or_unrelated_events(){for input in [r#"{"action":"progressUpdate","achievements":[{"id":1},{"percentComplete":100}]}"#,r#"{"nested":{"action":"progressUpdate"},"achievements":[{"id":1,"percentComplete":100}]}"#,r#"{"action":"progressUpdate","achievements":[{"id":1,"id":2,"percentComplete":100}]}"#,r#"{"action":"progressUpdate","achievements":[{"id":55,"percentComplete":100},{"id":1,"percentComplete":101}]}"#]{assert!(parse_update(input).is_empty());}}
