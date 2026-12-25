@@ -152,10 +152,17 @@ pub(super) fn locate(base:usize)->Option<StockLocation>{
 }
 fn bitmap_snapshot(loc:StockLocation)->Option<Vec<u8>>{
     let mut bytes=vec![0u8;loc.capacity.div_ceil(8)];
-    let mut got=0usize;
     loc.bitmap.checked_add(bytes.len())?;
-    let ok=unsafe{ReadProcessMemory(GetCurrentProcess(),loc.bitmap as *const c_void,bytes.as_mut_ptr().cast(),bytes.len(),&mut got)};
-    (ok!=0 && got==bytes.len()).then_some(bytes)
+    #[cfg(windows)]
+    {
+        let mut got=0usize;
+        let ok=unsafe{ReadProcessMemory(GetCurrentProcess(),loc.bitmap as *const c_void,bytes.as_mut_ptr().cast(),bytes.len(),&mut got)};
+        (ok!=0 && got==bytes.len()).then_some(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::linux_runtime::platform_read(loc.bitmap,&mut bytes).then_some(bytes)
+    }
 }
 fn root_at(manager:usize,handle:u32)->Option<usize>{
     let i=(handle&MASK) as usize;
