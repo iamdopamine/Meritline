@@ -805,6 +805,13 @@ impl AppState {
         }
     }
 
+    /// "Press keys...": keys that are still down (Enter on the row) have to come up first.
+    /// After a click or the pad's A none are, and `on_keys` only runs when a key changes, so
+    /// waiting for that there would swallow the first key.
+    fn key_capture(&self) -> Option<(Instant, bool, Option<usize>)> {
+        Some((Instant::now(), !self.held_vks.contains(&true), None))
+    }
+
     fn on_keys(&mut self, vks: &[u8]) {
         self.held_vks.fill(false);
         for &vk in vks {
@@ -938,10 +945,23 @@ impl AppState {
             self.settings_page = 0;
             self.settings_row = 0;
         } else if keyboard_pressed && self.release_deadline.is_none() {
-            self.hub_open = false;
-            self.hub.leave();
+            // The same page as the host hotkey and Guide, not the legacy sidebar list.
             self.list_open = !self.list_open;
+            self.hub_open = self.list_open;
+            self.hub.pause_page = true;
             self.settings_open = false;
+            if !self.list_open {
+                self.hub.leave();
+            }
+        // In the full Hub, Q/E cycle its tabs like LB/RB in `on_gamepad`.
+        } else if self.list_open
+            && self.hub_open
+            && !self.hub.editing
+            && (settings_pressed || ach_pressed)
+        {
+            let ps = self.prefs.effective_interface() == 3;
+            let step = if settings_pressed { Action::Right } else { Action::Left };
+            let _ = self.hub.action(step, &self.progress, ps, true);
         } else if self.list_open && ((!self.hub_open || !self.hub.editing) && (settings_pressed || ach_pressed)) {
             let current = if self.hub_open {
                 1
@@ -987,7 +1007,7 @@ impl AppState {
                             self.pad_capture = Some((Instant::now(), PadCapture::default()));
                             self.hub.remap_text = Some(tr("Press buttons...", "Pressione os botões...").into());
                         } else {
-                            self.capture = Some((Instant::now(), false, None));
+                            self.capture = self.key_capture();
                             self.hub.remap_text = Some(tr("Press keys...", "Pressione as teclas...").into());
                         }
                         self.capture_error = false;
@@ -1054,7 +1074,7 @@ impl AppState {
                         if self.settings_row % 2 == 0 {
                             self.pad_capture = Some((Instant::now(), PadCapture::default()));
                         } else {
-                            self.capture = Some((Instant::now(), false, None));
+                            self.capture = self.key_capture();
                         }
                         self.capture_error = false;
                     }
@@ -1323,7 +1343,7 @@ impl AppState {
                             self.pad_capture = Some((Instant::now(), PadCapture::default()));
                             self.hub.remap_text = Some(tr("Press buttons...", "Pressione os botões...").into());
                         } else {
-                            self.capture = Some((Instant::now(), false, None));
+                            self.capture = self.key_capture();
                             self.hub.remap_text = Some(tr("Press keys...", "Pressione as teclas...").into());
                         }
                         self.capture_error = false;
@@ -1385,7 +1405,7 @@ impl AppState {
                         if self.settings_row % 2 == 0 {
                             self.pad_capture = Some((Instant::now(), PadCapture::default()));
                         } else {
-                            self.capture = Some((Instant::now(), false, None));
+                            self.capture = self.key_capture();
                         }
                         self.capture_error = false;
                     }
@@ -1482,7 +1502,23 @@ impl AppState {
                         if self.hub.pause_page {
                             let g = Geometry::for_session(w, h, true);
                             let (hx, hy) = g.point(px, py);
-                            if let Some(row) = self.hub.pause_settings_click(hx, hy) {
+                            let footer = self.hub.remap_footer(hx, hy);
+                            let awaiting = self.capture.is_some() || self.pad_capture.is_some();
+                            let row = match footer {
+                                _ if awaiting => None,
+                                // "Change" stands for the selected shortcut row.
+                                Some(true) => self.hub.pause_settings_row(),
+                                _ => self.hub.pause_settings_click(hx, hy),
+                            };
+                            if awaiting {
+                                // Until the button or key is in, only "Cancel" reacts.
+                                if footer == Some(false) {
+                                    self.capture = None;
+                                    self.pad_capture = None;
+                                    self.capture_error = false;
+                                    self.hub.remap_text = None;
+                                }
+                            } else if let Some(row) = row {
                                 let before = self.prefs;
                                 match row {
                                     0..=5 => {
@@ -1495,7 +1531,7 @@ impl AppState {
                                                     .into(),
                                             );
                                         } else {
-                                            self.capture = Some((Instant::now(), false, None));
+                                            self.capture = self.key_capture();
                                             self.hub.remap_text = Some(
                                                 tr("Press keys...", "Pressione as teclas...").into(),
                                             );
@@ -1503,13 +1539,15 @@ impl AppState {
                                         self.capture_error = false;
                                     }
                                     7 | 8 => self.apply_pause_setting(row, 1),
-                                    6 | 10..=13 | 15 | 16 => {
-                                        let dir = if hx < 959.0 { -1 } else { 1 };
+                                    // Only the arrows change the value; anywhere else the
+                                    // click just selects the row (same areas as on Windows).
+                                    6 | 10..=13 | 15 | 16 if hx >= 920.0 => {
+                                        let dir = if hx < 960.0 { -1 } else { 1 };
                                         self.apply_pause_setting(row, dir);
                                     }
-                                    9 => {
-                                        let dir = if hx < 742.5 { -1 } else { 1 };
-                                        self.apply_pause_setting(row, dir);
+                                    9 if (640.0..=845.0).contains(&hx) => {
+                                        let level = ((hx - 650.0) / 185.0).clamp(0.0, 1.0);
+                                        self.prefs.volume = (level * 4.0).round() as usize;
                                     }
                                     14 => {
                                         if self.toast.is_none() && self.queue.is_empty() {
@@ -1583,7 +1621,7 @@ impl AppState {
                                         if row % 2 == 0 {
                                             self.pad_capture = Some((Instant::now(), PadCapture::default()));
                                         } else {
-                                            self.capture = Some((Instant::now(), false, None));
+                                            self.capture = self.key_capture();
                                         }
                                         self.capture_error = false;
                                     } else if self.settings_page == 2 && row == 3 {
@@ -1609,7 +1647,12 @@ impl AppState {
             }
         }
         if wheel != 0 {
-            if !self.hub_open && !self.settings_open {
+            if self.hub_open {
+                if self.capture.is_none() && self.pad_capture.is_none() {
+                    let ps = self.prefs.effective_interface() == 3;
+                    let _ = self.hub.pause_wheel(wheel < 0, &self.progress, ps);
+                }
+            } else if !self.settings_open {
                 if wheel > 0 && self.list_page > 0 {
                     self.list_page -= 1;
                 } else if wheel < 0 && self.list_page + 1 < pages() {
@@ -1679,6 +1722,11 @@ fn sanitize_hud_text(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Text scale of PengVIn's HUD font for a height in pixels.
+fn hud_scale(px_size: f32) -> f32 {
+    (px_size / 18.0).clamp(0.45, 4.0)
+}
+
 fn draw_text_fit(
     ov: &Overlay,
     text: &str,
@@ -1695,7 +1743,7 @@ fn draw_text_fit(
     }
     let clean = sanitize_hud_text(text);
     let text = clean.as_ref();
-    let scale = (px_size / 18.0).clamp(0.45, 4.0);
+    let scale = hud_scale(px_size);
     let (mw, _mh) = ov.measure_text(text, scale);
     let fit_scale = if mw > w && mw > 0.0 {
         (scale * (w / mw)).max(0.42)
@@ -1712,6 +1760,47 @@ fn draw_text_fit(
     ov.push_clip(x, y, w, h);
     ov.draw_text(tx, ty, text, fit_scale, col, align);
     ov.pop_clip();
+}
+
+/// Splits a text at its spaces into at most `max` lines; what doesn't fit stays on the last one.
+fn wrap_lines<'a>(text: &'a str, max: usize, fits: impl Fn(&str) -> bool) -> Vec<&'a str> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while lines.len() + 1 < max && !fits(rest) {
+        let spaces = rest.match_indices(' ').map(|(i, _)| i);
+        let Some(end) = spaces.take_while(|&i| fits(&rest[..i])).last() else {
+            break;
+        };
+        lines.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
+    lines.push(rest);
+    lines
+}
+
+/// Like `draw_text_fit`, but first breaks a long text into as many lines as the box has room for,
+/// as `DT_WORDBREAK` does on Windows.
+fn draw_text_wrapped(
+    ov: &Overlay,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    px_size: f32,
+    col: [f32; 4],
+    align: i32,
+) {
+    let text = sanitize_hud_text(text);
+    let scale = hud_scale(px_size);
+    let glyphs = ov.measure_text(&text, scale).1.max(1.0);
+    let lines = wrap_lines(&text, (h / glyphs) as usize, |t| ov.measure_text(t, scale).0 <= w);
+    let count = lines.len() as f32;
+    let step = (glyphs * 1.25).min(h / count);
+    let top = y + (h - step * count) * 0.5;
+    for (i, line) in lines.into_iter().enumerate() {
+        draw_text_fit(ov, line, x, top + step * i as f32, w, step, px_size, col, align);
+    }
 }
 
 /// Blits a cross-platform software `draw::Canvas` to PengVIn's `Overlay`
@@ -1804,7 +1893,12 @@ fn blit_canvas(
             cmd.color.b as f32 / 255.0,
             (cmd.color.a as f32 / 255.0) * alpha,
         ];
-        draw_text_fit(
+        let draw_text = if cmd.fmt & draw::DT_WORDBREAK != 0 {
+            draw_text_wrapped
+        } else {
+            draw_text_fit
+        };
+        draw_text(
             ov,
             &cmd.text,
             ox + cmd.x * sx,
@@ -2252,7 +2346,7 @@ pub unsafe extern "C" fn pengvin_mod_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pengvin_abi::{PAD_DOWN, PAD_RIGHT_SHOULDER};
+    use crate::pengvin_abi::{PAD_A, PAD_DOWN, PAD_RIGHT_SHOULDER};
 
     fn test_app() -> AppState {
         let (_tx, rx) = mpsc::channel();
@@ -2309,6 +2403,74 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_opens_the_hub_and_cycles_its_tabs() {
+        let mut app = test_app();
+        app.prefs.shortcut = settings::CTRL | settings::SHIFT | 0x78;
+        let chord = [0x11, 0x10, 0x78];
+        app.on_keys(&chord);
+        assert!(app.list_open && app.hub_open && app.hub.pause_page);
+
+        for (key, tab) in [(b'E', 1), (b'Q', 0), (b'Q', 5), (b'Q', 4), (b'E', 5), (b'E', 0)] {
+            app.on_keys(&[]);
+            app.on_keys(&[key]);
+            assert!(app.hub_open && !app.settings_open);
+            assert_eq!(app.hub.pause_tab_index(), Some(tab));
+        }
+
+        app.on_keys(&[]);
+        app.on_keys(&chord);
+        assert!(!app.list_open && !app.hub_open && !app.settings_open);
+    }
+
+    #[test]
+    fn remap_takes_the_first_key_once_none_is_held() {
+        let mut app = test_app();
+        app.list_open = true;
+        app.hub_open = true;
+        app.hub.pause_page = true;
+        for _ in 0..2 {
+            app.hub.action(Action::Left, &app.progress, false, true);
+        }
+        for _ in 0..5 {
+            app.hub.action(Action::Down, &app.progress, false, true);
+        }
+        let pending = |app: &AppState| app.capture.and_then(|(_, _, code)| code);
+
+        // Started with the pad: no key is down, so the first one counts.
+        app.on_gamepad(0, true, Pad { buttons: PAD_A, ..Pad::default() });
+        assert!(app.capture.is_some());
+        app.on_keys(&[b'R']);
+        assert_eq!(pending(&app), Some(b'R' as usize));
+
+        // Started with Enter: that key has to come up before another one counts.
+        app.capture = None;
+        app.on_keys(&[]);
+        app.on_keys(&[0x0d]);
+        assert!(app.capture.is_some());
+        app.on_keys(&[0x0d, b'R']);
+        assert_eq!(pending(&app), None);
+        app.on_keys(&[]);
+        app.on_keys(&[b'R']);
+        assert_eq!(pending(&app), Some(b'R' as usize));
+    }
+
+    #[test]
+    fn wheel_moves_the_hub_except_during_a_remap() {
+        let mut app = test_app();
+        app.list_open = true;
+        app.hub_open = true;
+        app.hub.pause_page = true;
+        assert!(app.on_mouse(0, 0, 0, -1));
+        assert_eq!(app.hub.page, 1);
+        assert!(app.on_mouse(0, 0, 0, 1));
+        assert_eq!(app.hub.page, 0);
+
+        app.capture = Some((Instant::now(), false, None));
+        assert!(app.on_mouse(0, 0, 0, -1));
+        assert_eq!(app.hub.page, 0);
+    }
+
+    #[test]
     fn passive_mouse_motion_does_not_clear_controller_hint() {
         let mut app = test_app();
         app.list_open = true;
@@ -2322,6 +2484,18 @@ mod tests {
         // An actual mouse wheel or click switches back to keyboard/mouse hints.
         assert!(app.on_mouse(0, 0, 0, 1));
         assert!(!app.controller_hint);
+    }
+
+    #[test]
+    fn long_text_uses_the_lines_it_has() {
+        let fits = |t: &str| t.chars().count() <= 20;
+        assert_eq!(wrap_lines("Complete Chapter 1.", 2, fits), ["Complete Chapter 1."]);
+        let long = "Rob 3 shops back-to-back with your partner";
+        assert_eq!(wrap_lines(long, 1, fits), [long]);
+        assert_eq!(wrap_lines(long, 2, fits), ["Rob 3 shops", "back-to-back with your partner"]);
+        assert_eq!(wrap_lines(long, 9, fits), ["Rob 3 shops", "back-to-back with", "your partner"]);
+        // Nothing to break at: left as it is, `draw_text_fit` shrinks it.
+        assert_eq!(wrap_lines("Donaudampfschifffahrtsgesellschaft", 2, fits).len(), 1);
     }
 
     #[test]

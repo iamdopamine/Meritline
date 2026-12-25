@@ -527,7 +527,7 @@ fn settings_preview(a:&mut Paint,hub:&Hub,p:&crate::settings::Preferences,contro
         ("Open the folder containing themes.","Abra a pasta que contém os temas."),
 ];
     if let Some(value)=&hub.remap_text { if hub.settings_selected<6 { rows[hub.settings_selected].1=value.clone(); } }
-    let start=layout::settings_start(hub.settings_selected);
+    let start=hub.settings_start;
     for i in start..rows.len(){
         let y=layout::settings_y(start,i);let group=layout::settings_group(i);
         if y-42.>=layout::SETTINGS_BOTTOM{break;}
@@ -566,7 +566,7 @@ fn settings_preview(a:&mut Paint,hub:&Hub,p:&crate::settings::Preferences,contro
         }else{label(a,&regular,&rows[i].1,550.,y,425.,72.,25.,ink,DT_RIGHT,false);}
     }
     a.rect(1010.,221.,6.,600.,3.,alpha(0xEED5F4,45));
-    let last=layout::settings_start(layout::SETTINGS_ROWS-1).max(1);
+    let last=layout::settings_scroll(0,layout::SETTINGS_ROWS-1).max(1);
     a.rect(1010.,221.+(600.-228.)*start as f32/last as f32,6.,228.,3.,alpha(0xEED5F4,125));
     let i=hub.settings_selected.min(rows.len()-1);
     label(a,&heading(),rows[i].0,1170.,179.,696.,48.,32.,fg,0,false);
@@ -580,7 +580,17 @@ fn settings_preview(a:&mut Paint,hub:&Hub,p:&crate::settings::Preferences,contro
 // Reuse the flattened Classic wallpaper as a tone-on-tone detail map.
 // Its original diagonal gradient is reconstructed analytically; only the
 // residual artwork detail is transferred to the selected theme background.
+// That is work for every pixel of the page, so the finished picture is kept
+// until the size or the theme's background changes.
+thread_local! { static THEMED: std::cell::RefCell<Option<(i32,i32,crate::theme::Fill,Vec<u32>)>> = const { std::cell::RefCell::new(None) }; }
 fn themed_background(c:&mut Canvas,theme:&Theme){
+    let (w,h,fill)=(c.w,c.h,theme.panel.background);
+    THEMED.with_borrow_mut(|kept|match kept{
+        Some((kw,kh,kf,px)) if (*kw,*kh,*kf)==(w,h,fill)=>{c.px().copy_from_slice(px);c.mask.fill(255);}
+        _=>{paint_themed_background(c,theme);*kept=Some((w,h,fill,c.px().to_vec()));}
+    });
+}
+fn paint_themed_background(c:&mut Canvas,theme:&Theme){
     let background=super::packed_rgb::background();
     let (w,h)=(c.w as f32,c.h as f32);
     let sample=theme.panel.background.sampler(0.,0.,w,h);
@@ -742,4 +752,20 @@ pub(super) fn render(hub:&Hub,p:&Progress,icons:&[Option<Icon>],ps:bool,g:Geomet
     footer(&mut a,hub,primary,l[11],select,back,controller);
     if hub.save_error{a.text(l[14],47.,970.,759.,28.,17.,accent,false,0);}
     a.c.finish();Some(a.c)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn kept_background_matches_a_fresh_one(){
+        let mut light=Theme::builtin();light.panel.background.from=Color{r:230,g:214,b:233,a:255};
+        let mut turned=light.clone();turned.panel.background.angle+=45.;
+        let dark=Theme::builtin();
+        for (theme,w,h) in [(&dark,192,108),(&dark,192,108),(&light,192,108),(&turned,192,108),(&turned,108,192),(&dark,192,108)]{
+            let (Some(mut kept),Some(mut fresh))=(Canvas::new(w,h),Canvas::new(w,h)) else{panic!("canvas")};
+            themed_background(&mut kept,theme);paint_themed_background(&mut fresh,theme);
+            assert!(kept.px()==fresh.px());assert!(kept.mask==fresh.mask);
+            assert!(kept.mask.iter().all(|&m|m==255));
+        }
+    }
 }
