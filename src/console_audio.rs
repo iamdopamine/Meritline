@@ -10,25 +10,8 @@ fn source(variant:&str)->Option<&'static [u8]>{
 }
 fn u16_at(b:&[u8],i:usize)->Option<u16>{Some(u16::from_le_bytes(b.get(i..i+2)?.try_into().ok()?))}
 fn u32_at(b:&[u8],i:usize)->Option<u32>{Some(u32::from_le_bytes(b.get(i..i+4)?.try_into().ok()?))}
-fn scale_pcm(b:&[u8],volume:usize)->Option<Vec<u16>>{
-    if b.len()<44||b.len()>16*1024*1024||b.get(..4)?!=b"RIFF"||b.get(8..12)?!=b"WAVE"{return None;}
-    let limit=(u32_at(b,4)? as usize).checked_add(8)?;if limit>b.len(){return None;}
-    let mut i=12;let mut fmt=false;let mut align=0usize;let mut range=None;
-    while i+8<=limit{let n=u32_at(b,i+4)? as usize;let start=i+8;let end=start.checked_add(n)?;if end>limit{return None;}
-        match &b[i..i+4]{b"fmt "=>{if n<16||u16_at(b,start)?!=1||u16_at(b,start+14)?!=16{return None;}let channels=u16_at(b,start+2)? as usize;let rate=u32_at(b,start+4)?;align=u16_at(b,start+12)? as usize;if !(1..=2).contains(&channels)||align!=channels*2||!(8000..=96000).contains(&rate){return None;}fmt=true;},b"data"=>{if range.is_some(){return None;}range=Some(start..end);},_=>{}}
-        i=end.checked_add(n%2)?;
-    }
-    let r=range?;if !fmt||r.is_empty()||r.len()%align!=0{return None;}
-    let mut out=b[..limit].to_vec();let v=volume.min(4) as i32;
-    for c in out[r].chunks_exact_mut(2){let n=i16::from_le_bytes([c[0],c[1]]) as i32;let q=(n*v/4) as i16;c.copy_from_slice(&q.to_le_bytes());}
-    if out.len()%2!=0{out.push(0);}Some(out.chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect())
-}
-pub fn audio(variant:&str,volume:usize)->Option<Vec<u16>>{scale_pcm(source(variant)?,volume)}
-
-/// Parses embedded PCM16 WAV into `(sample_rate, channels, interleaved_f32)` for PengVIn's
-/// `Audio::pcm` / `AudioV25::clip_play_pcm_slot`.
-pub fn audio_pcm_f32(variant:&str,volume:usize)->Option<(u32,u16,Vec<f32>)>{
-    let b=source(variant)?;
+/// Validates an embedded PCM16 WAV buffer and returns `(limit, rate, channels, data_range)`.
+fn parse_pcm16_wav(b:&[u8],max_rate:u32)->Option<(usize,u32,u16,std::ops::Range<usize>)>{
     if b.len()<44||b.len()>16*1024*1024||b.get(..4)?!=b"RIFF"||b.get(8..12)?!=b"WAVE"{return None;}
     let limit=(u32_at(b,4)? as usize).checked_add(8)?;if limit>b.len(){return None;}
     let mut i=12;let mut fmt=None;let mut range=None;
@@ -39,7 +22,7 @@ pub fn audio_pcm_f32(variant:&str,volume:usize)->Option<(u32,u16,Vec<f32>)>{
                 let channels=u16_at(b,start+2)?;
                 let rate=u32_at(b,start+4)?;
                 let align=u16_at(b,start+12)? as usize;
-                if !(1..=2).contains(&channels)||align!=channels as usize*2||!(8000..=192000).contains(&rate){return None;}
+                if !(1..=2).contains(&channels)||align!=channels as usize*2||!(8000..=max_rate).contains(&rate){return None;}
                 fmt=Some((rate,channels,align));
             }
             b"data"=>{if range.is_some(){return None;}range=Some(start..end);}
@@ -49,12 +32,49 @@ pub fn audio_pcm_f32(variant:&str,volume:usize)->Option<(u32,u16,Vec<f32>)>{
     }
     let (rate,channels,align)=fmt?;let r=range?;
     if r.is_empty()||r.len()%align!=0{return None;}
+    Some((limit,rate,channels,r))
+}
+fn scale_pcm(b:&[u8],volume:usize)->Option<Vec<u16>>{
+    let (limit,_,_,r)=parse_pcm16_wav(b,96000)?;
+    let mut out=b[..limit].to_vec();let v=volume.min(4) as i32;
+    for c in out[r].chunks_exact_mut(2){let n=i16::from_le_bytes([c[0],c[1]]) as i32;let q=(n*v/4) as i16;c.copy_from_slice(&q.to_le_bytes());}
+    if out.len()%2!=0{out.push(0);}Some(out.chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect())
+}
+pub fn audio(variant:&str,volume:usize)->Option<Vec<u16>>{scale_pcm(source(variant)?,volume)}
+
+/// Parses embedded PCM16 WAV into `(sample_rate, channels, interleaved_f32)` for PengVIn's
+/// `Audio::pcm` / `AudioV25::clip_play_pcm_slot`.
+#[allow(dead_code)]
+pub fn audio_pcm_f32(variant:&str,volume:usize)->Option<(u32,u16,Vec<f32>)>{
+    let b=source(variant)?;
+    let (_,rate,channels,r)=parse_pcm16_wav(b,192000)?;
     let scale=(volume.min(4) as f32)/4.0;
     let samples=b[r].chunks_exact(2).map(|c|(i16::from_le_bytes([c[0],c[1]]) as f32/32768.0)*scale).collect();
     Some((rate,channels,samples))
 }
 
+/// Encodes mono PCM16 samples as a complete RIFF/WAVE byte buffer.
+pub fn encode_pcm16_wav(rate:u32,samples:&[i16])->Vec<u8>{
+    let data_len=(samples.len()*2) as u32;
+    let mut w=Vec::with_capacity(44+data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36+data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate*2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {w.extend_from_slice(&s.to_le_bytes());}
+    w
+}
+
 /// Synthesizes the native achievement chime as mono 44.1 kHz `f32` PCM.
+#[allow(dead_code)]
 pub fn chime_f32(volume:usize)->(u32,u16,Vec<f32>){
     let rate=44100u32;
     let scale=(volume.min(4) as f32)/4.0;

@@ -4,7 +4,6 @@
 //! `KeyboardApi`, `WindowApi`, `ActionsApi`, `ConfigApi`, `SessionApi`, and `Overlay`.
 
 use crate::console_audio;
-use crate::data::LIST;
 use crate::draw::{
     self, drawer_geometry, fit_scale, nav_target, pages, NavTarget, ThemeRow, PANEL_W, TOAST_H,
     TOAST_W,
@@ -18,6 +17,9 @@ use crate::pengvin_abi::{
     BLOCK_MOUSE, CODE_OK, HOOK_OK, PAD_EXTRA_GUIDE,
 };
 use crate::profile_language;
+use crate::runtime_common::{
+    self, RVA_SET_BODY_BYTES, RVA_SET_BODY_STRING, SLOT_SET_BODY_BYTES, SLOT_SET_BODY_STRING,
+};
 use crate::settings::{self, tr, PadCapture, PadResult, Preferences};
 use crate::state::{self, Progress, COUNT};
 use crate::theme_store::Themes;
@@ -31,14 +33,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-// Import slot RVAs in the title PE image (libHttpClient.GDK.dll thunks).
-const SLOT_SET_BODY_BYTES: usize = 0x6794070;
-const SLOT_SET_BODY_STRING: usize = 0x6794078;
-// Exports of libHttpClient.GDK.dll.
-const RVA_SET_BODY_BYTES: usize = 0x2d10;
-const RVA_SET_BODY_STRING: usize = 0x5c00;
+use std::time::{Duration, Instant};
 
 const TOAST_IN: f32 = 0.25;
 const TOAST_OUT: f32 = 0.25;
@@ -51,12 +46,6 @@ static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static APP: OnceLock<Mutex<AppState>> = OnceLock::new();
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static TOGGLE_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-static BODY_BYTES_CALLS: AtomicUsize = AtomicUsize::new(0);
-static BODY_STRING_CALLS: AtomicUsize = AtomicUsize::new(0);
-static PROGRESS_BODIES: AtomicUsize = AtomicUsize::new(0);
-static VALID_EVENTS: AtomicUsize = AtomicUsize::new(0);
-static UNPARSED_BODIES: AtomicUsize = AtomicUsize::new(0);
 
 static ORIG_BYTES: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STRING: AtomicUsize = AtomicUsize::new(0);
@@ -80,10 +69,7 @@ pub(crate) fn log(line: &str) {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    runtime_common::now_secs()
 }
 
 fn host_read_bytes(address: usize, out: &mut [u8]) -> bool {
@@ -219,27 +205,11 @@ pub(crate) fn platform_remove_text_hook() {
 pub(crate) mod pause_lifecycle;
 
 fn on_body(b: &[u8]) {
-    if b.len() > 64 * 1024 || !b.windows(14).any(|w| w == b"progressUpdate") {
-        return;
-    }
-    PROGRESS_BODIES.fetch_add(1, Ordering::Relaxed);
-    let updates = std::str::from_utf8(b)
-        .map(state::parse_update)
-        .unwrap_or_default();
-    if updates.is_empty() {
-        UNPARSED_BODIES.fetch_add(1, Ordering::Relaxed);
-    }
-    if let Some(tx) = TX.get() {
-        for u in updates {
-            if tx.lock().is_ok_and(|t| t.send(u).is_ok()) {
-                VALID_EVENTS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
+    runtime_common::on_body(b, TX.get());
 }
 
 unsafe extern "win64" fn set_body_bytes(call: *mut c_void, body: *const u8, size: u32) -> i32 {
-    BODY_BYTES_CALLS.fetch_add(1, Ordering::Relaxed);
+    runtime_common::record_body_bytes_call();
     if !body.is_null() && size <= 64 * 1024 {
         let len = size as usize;
         if let Some(h) = HOST.get() {
@@ -258,7 +228,7 @@ unsafe extern "win64" fn set_body_bytes(call: *mut c_void, body: *const u8, size
 }
 
 unsafe extern "win64" fn set_body_string(call: *mut c_void, body: *const c_char) -> i32 {
-    BODY_STRING_CALLS.fetch_add(1, Ordering::Relaxed);
+    runtime_common::record_body_string_call();
     if !body.is_null() {
         if let Some(h) = HOST.get() {
             if h.memory.is_readable_range(body as usize, 1) {
@@ -473,16 +443,7 @@ impl AppState {
     fn new(rx: Receiver<(u32, u32)>) -> Self {
         let dir = state::dir();
         let progress_path = state::file();
-        let first_run = !progress_path.exists();
-        let (progress, progress_unread) = match Progress::load(&progress_path) {
-            Ok(p) => (p, false),
-            Err(e) => {
-                log(&format!(
-                    "progress unreadable: {e}; file kept, merged before the next save"
-                ));
-                (Progress::new(), true)
-            }
-        };
+        let (progress, first_run, progress_unread) = runtime_common::load_progress(&progress_path, log);
         let (n, score) = progress.unlocked();
         log(&format!(
             "loaded {n} unlocked, {score} G{}",
@@ -560,10 +521,7 @@ impl AppState {
     }
 
     fn save_progress_now(&mut self) {
-        match self
-            .progress
-            .save(&self.progress_path, &mut self.progress_unread)
-        {
+        match runtime_common::save_progress_atomic(&self.progress_path, &mut self.progress, &mut self.progress_unread) {
             Ok(()) => {
                 self.save_pending = false;
                 log("progress saved");
@@ -590,41 +548,20 @@ impl AppState {
         }
         if self.last_stats.elapsed() >= Duration::from_secs(30) {
             self.last_stats = Instant::now();
-            let stats = [
-                BODY_BYTES_CALLS.load(Ordering::Relaxed),
-                BODY_STRING_CALLS.load(Ordering::Relaxed),
-                PROGRESS_BODIES.load(Ordering::Relaxed),
-                VALID_EVENTS.load(Ordering::Relaxed),
-                UNPARSED_BODIES.load(Ordering::Relaxed),
-            ];
+            let stats = runtime_common::capture_stats();
             if self.previous_stats != Some(stats) {
                 self.previous_stats = Some(stats);
-                log(&format!(
-                    "capture stats: bytes_calls={} string_calls={} progress_bodies={} valid_events={} unparsed_bodies={}",
-                    stats[0], stats[1], stats[2], stats[3], stats[4]
-                ));
+                log(&runtime_common::format_capture_stats(stats));
             }
         }
 
-        let mut changed = false;
-        while let Ok((id, pct)) = self.rx.try_recv() {
-            if !(1..=COUNT as u32).contains(&id) {
-                continue;
-            }
-            let before = self.progress.items.get(id as usize - 1).copied();
-            let newly = self.progress.apply(id, pct, now());
-            let updated = self.progress.items.get(id as usize - 1).copied() != before;
-            changed |= updated;
-            if updated {
-                log(&format!("achievement event: id={id} percent={pct}"));
-            }
-            if newly {
-                log(&format!("unlocked id={id}"));
-                if self.prefs.notifications {
-                    self.queue.push_back((id as usize - 1, false));
-                }
-            }
-        }
+        let (changed, newly_queued) = runtime_common::drain_progress_events(
+            &self.rx,
+            &mut self.progress,
+            self.prefs.notifications,
+            log,
+        );
+        self.queue.extend(newly_queued);
         if changed {
             self.save_pending = true;
         }
@@ -661,10 +598,7 @@ impl AppState {
                 if guide_down && !prev_guide {
                     if self.pad_capture.is_some() {
                         if self.capture_settings == 0 {
-                            let mut next = self.prefs;
-                            next.controller = settings::GUIDE;
-                            if next.shortcuts_valid() {
-                                self.prefs = next;
+                            if runtime_common::apply_pad_binding(&mut self.prefs, 0, settings::GUIDE) {
                                 self.prefs_saved = self.prefs.save();
                                 self.pad_capture = None;
                                 self.capture_error = false;
@@ -760,14 +694,8 @@ impl AppState {
         }
         if self.toast.is_none() && focused {
             if let Some((id, preview)) = self.queue.pop_front() {
-                let variant = if preview {
-                    self.prefs.preview_variant().map(str::to_owned)
-                } else {
-                    LIST.get(id).and_then(|a| {
-                        draw::console_clip::unlock_variant(self.prefs.effective_notification(), a.1)
-                            .map(str::to_owned)
-                    })
-                };
+                let variant = runtime_common::toast_variant_for(id, preview, &self.prefs)
+                    .map(str::to_owned);
                 let hold = self.prefs.notification_seconds();
                 if self.prefs.sound && self.prefs.volume > 0 {
                     if let Some(ref v) = variant {
@@ -786,22 +714,37 @@ impl AppState {
         }
     }
 
-    fn apply_pause_setting(&mut self, row: usize, dir: i32) {
-        match row {
-            6 => self.prefs.change_page(1, 6, dir),
-            7 => self.prefs.change_page(2, 0, dir),
-            8 => self.prefs.change_page(2, 1, dir),
-            9 => self.prefs.change_page(2, 2, dir),
-            10 => self.prefs.change_page(2, 4, dir),
-            11 => self.prefs.change_page(2, 5, dir),
-            12 => self.prefs.change_page(2, 6, dir),
-            13 => self.prefs.change_page(2, 7, dir),
-            15 => self.prefs.change_page(3, 5, dir),
-            16 => {
-                self.themes.step(dir);
-                let _ = settings::save_theme(self.themes.name());
+    fn start_remap(&mut self, row: usize) {
+        self.capture_settings = row / 2;
+        if row % 2 == 0 {
+            self.pad_capture = Some((Instant::now(), PadCapture::default()));
+            self.hub.remap_text = Some(tr("Press buttons...", "Pressione os botões...").into());
+        } else {
+            self.capture = self.key_capture();
+            self.hub.remap_text = Some(tr("Press keys...", "Pressione as teclas...").into());
+        }
+        self.capture_error = false;
+    }
+
+    fn save_and_sync_prefs(&mut self, before: Preferences) {
+        if self.prefs != before {
+            self.prefs_saved = self.prefs.save();
+            if before.notifications && !self.prefs.notifications {
+                self.queue.clear();
+                self.toast = None;
+                send_audio(AudioCmd::Stop);
+            } else if !self.prefs.sound || self.prefs.volume == 0 {
+                send_audio(AudioCmd::Stop);
             }
-            _ => {}
+        }
+    }
+
+    fn apply_pause_setting(&mut self, row: usize, dir: i32) {
+        if let Some((page, mapped_row)) = runtime_common::pause_setting_mapping(row) {
+            self.prefs.change_page(page, mapped_row, dir);
+        } else if row == 16 {
+            self.themes.step(dir);
+            let _ = settings::save_theme(self.themes.name());
         }
     }
 
@@ -828,27 +771,9 @@ impl AppState {
         let alt = key(0x12) || key(0xa4) || key(0xa5);
         let win = key(0x5b) || key(0x5c);
 
-        let keys = [
-            ctrl && shift && !alt && !win && key(0x77),
-            key(0x21),
-            key(0x22),
-            ctrl && shift && alt && key(0x54),
-            ctrl && !shift && !alt && !win && key(0x7b),
-            !ctrl && !shift && !alt && !win && key(0x77),
-            !ctrl && !shift && !alt && !win && key(0x78),
-            ctrl && !shift && !alt && !win && key(0x77),
-            key(0x75),
-            key(0x26),
-            key(0x28),
-            key(0x25),
-            key(0x27),
-            key(0x0d),
-            key(0x09),
-            ctrl && shift && alt && !win && key(0x77),
-            key(0x1b),
-            key(0x08),
-        ];
-        let pressed = |i: usize| keys[i] && !self.prev_keys[i];
+        let keys = runtime_common::build_ui_keys(ctrl, shift, alt, win, key);
+        let prev_keys = self.prev_keys;
+        let pressed = |i: usize| keys[i] && !prev_keys[i];
         let mods = (if ctrl { settings::CTRL } else { 0 })
             | (if shift { settings::SHIFT } else { 0 })
             | (if alt { settings::ALT } else { 0 });
@@ -894,14 +819,7 @@ impl AppState {
                     }
                 } else if let Some(code) = pending {
                     if !key((code & 255) as i32) && mods == 0 && !win {
-                        let mut next = self.prefs;
-                        match self.capture_settings {
-                            1 => next.achievements_key = code,
-                            2 => next.settings_key = code,
-                            _ => next.shortcut = code,
-                        }
-                        if next.shortcuts_valid() {
-                            self.prefs = next;
+                        if runtime_common::apply_key_binding(&mut self.prefs, self.capture_settings, code) {
                             self.capture = None;
                             self.capture_error = false;
                             self.hub.remap_text = None;
@@ -913,12 +831,7 @@ impl AppState {
                     }
                 } else if down.len() == 1 && !win {
                     let code = mods | down[0];
-                    let ok = if self.capture_settings != 0 {
-                        settings::valid_settings_key(code)
-                    } else {
-                        settings::valid_shortcut(code)
-                    };
-                    if ok {
+                    if runtime_common::is_valid_capture_key(self.capture_settings, code) {
                         self.capture = Some((start, true, Some(code)));
                         self.capture_error = false;
                         self.hub.remap_text = Some(settings::shortcut_name(code));
@@ -975,13 +888,17 @@ impl AppState {
             } else {
                 NavTarget::Previous
             };
-            let next = target.resolve(current);
-            if next != current || (next == 2 && self.settings_page != settings::ROOT) {
+            if runtime_common::apply_nav_target(
+                current,
+                target,
+                &mut self.hub_open,
+                &mut self.settings_open,
+                &mut self.settings_page,
+                &mut self.settings_row,
+            )
+            .is_some()
+            {
                 self.hub.leave();
-                self.hub_open = next == 1;
-                self.settings_open = next == 2;
-                self.settings_page = settings::ROOT;
-                self.settings_row = 0;
             }
         } else if self.list_open && self.hub_open {
             let ps = self.prefs.effective_interface() == 3;
@@ -999,20 +916,10 @@ impl AppState {
                 pause_apply = Some((self.hub.settings_selected, 1));
                 Outcome::None
             } else if self.hub.settings_open && !self.hub.editing && pressed(13) {
-                match self.hub.settings_selected {
-                    0..=5 => {
-                        let row = self.hub.settings_selected;
-                        self.capture_settings = row / 2;
-                        if row % 2 == 0 {
-                            self.pad_capture = Some((Instant::now(), PadCapture::default()));
-                            self.hub.remap_text = Some(tr("Press buttons...", "Pressione os botões...").into());
-                        } else {
-                            self.capture = self.key_capture();
-                            self.hub.remap_text = Some(tr("Press keys...", "Pressione as teclas...").into());
-                        }
-                        self.capture_error = false;
-                    }
-                    7 | 8 => pause_apply = Some((self.hub.settings_selected, 1)),
+                let row = self.hub.settings_selected;
+                match row {
+                    0..=5 => self.start_remap(row),
+                    7 | 8 => pause_apply = Some((row, 1)),
                     14 => preview_requested = true,
                     17 => apply = Some((3, settings::FOLDER_ROW, 1)),
                     _ => {}
@@ -1048,19 +955,15 @@ impl AppState {
         } else if self.list_open && self.settings_open {
             let back = pressed(17) || pressed(16);
             if back {
-                if self.settings_page == settings::ROOT {
-                    self.settings_open = false;
-                    self.settings_row = 0;
-                } else {
-                    self.settings_row = self.settings_page - 1;
-                    self.settings_page = settings::ROOT;
-                }
+                runtime_common::settings_back(
+                    &mut self.settings_open,
+                    &mut self.settings_page,
+                    &mut self.settings_row,
+                );
             } else if pressed(9) {
-                let n = settings::page_rows(self.settings_page);
-                self.settings_row = (self.settings_row + n - 1) % n;
+                runtime_common::settings_move_row(self.settings_page, &mut self.settings_row, false);
             } else if pressed(10) || pressed(14) {
-                let n = settings::page_rows(self.settings_page);
-                self.settings_row = (self.settings_row + 1) % n;
+                runtime_common::settings_move_row(self.settings_page, &mut self.settings_row, true);
             } else if pressed(11) || pressed(12) || pressed(13) {
                 let left = pressed(11);
                 if self.settings_page == settings::ROOT {
@@ -1122,16 +1025,7 @@ impl AppState {
         if let Some((page, row, dir)) = apply {
             self.apply_setting(page, row, dir);
         }
-        if self.prefs != before_prefs {
-            self.prefs_saved = self.prefs.save();
-            if before_prefs.notifications && !self.prefs.notifications {
-                self.queue.clear();
-                self.toast = None;
-                send_audio(AudioCmd::Stop);
-            } else if !self.prefs.sound || self.prefs.volume == 0 {
-                send_audio(AudioCmd::Stop);
-            }
-        }
+        self.save_and_sync_prefs(before_prefs);
 
         self.prev_shortcut = shortcut_held;
         self.prev_settings_key = settings_held;
@@ -1227,14 +1121,7 @@ impl AppState {
                         }
                     }
                     PadResult::Save(mask) => {
-                        let mut next = self.prefs;
-                        match self.capture_settings {
-                            1 => next.achievements_pad = mask,
-                            2 => next.settings_pad = mask,
-                            _ => next.controller = mask,
-                        }
-                        if next.shortcuts_valid() {
-                            self.prefs = next;
+                        if runtime_common::apply_pad_binding(&mut self.prefs, self.capture_settings, mask) {
                             self.pad_capture = None;
                             self.capture_error = false;
                             self.hub.remap_text = None;
@@ -1303,13 +1190,17 @@ impl AppState {
             } else {
                 NavTarget::Previous
             };
-            let next = target.resolve(current);
-            if next != current || (next == 2 && self.settings_page != settings::ROOT) {
+            if runtime_common::apply_nav_target(
+                current,
+                target,
+                &mut self.hub_open,
+                &mut self.settings_open,
+                &mut self.settings_page,
+                &mut self.settings_row,
+            )
+            .is_some()
+            {
                 self.hub.leave();
-                self.hub_open = next == 1;
-                self.settings_open = next == 2;
-                self.settings_page = settings::ROOT;
-                self.settings_row = 0;
             }
         } else if self.list_open && self.hub_open {
             let ps = self.prefs.effective_interface() == 3;
@@ -1335,20 +1226,10 @@ impl AppState {
                 self.apply_pause_setting(self.hub.settings_selected, 1);
                 Outcome::None
             } else if self.hub.settings_open && !self.hub.editing && pad_down(0x1000) {
-                match self.hub.settings_selected {
-                    0..=5 => {
-                        let row = self.hub.settings_selected;
-                        self.capture_settings = row / 2;
-                        if row % 2 == 0 {
-                            self.pad_capture = Some((Instant::now(), PadCapture::default()));
-                            self.hub.remap_text = Some(tr("Press buttons...", "Pressione os botões...").into());
-                        } else {
-                            self.capture = self.key_capture();
-                            self.hub.remap_text = Some(tr("Press keys...", "Pressione as teclas...").into());
-                        }
-                        self.capture_error = false;
-                    }
-                    7 | 8 => self.apply_pause_setting(self.hub.settings_selected, 1),
+                let row = self.hub.settings_selected;
+                match row {
+                    0..=5 => self.start_remap(row),
+                    7 | 8 => self.apply_pause_setting(row, 1),
                     14 => preview_requested = true,
                     17 => apply = Some((3, settings::FOLDER_ROW, 1)),
                     _ => {}
@@ -1379,19 +1260,15 @@ impl AppState {
             }
         } else if self.list_open && self.settings_open {
             if pad_down(0x2000) {
-                if self.settings_page == settings::ROOT {
-                    self.settings_open = false;
-                    self.settings_row = 0;
-                } else {
-                    self.settings_row = self.settings_page - 1;
-                    self.settings_page = settings::ROOT;
-                }
+                runtime_common::settings_back(
+                    &mut self.settings_open,
+                    &mut self.settings_page,
+                    &mut self.settings_row,
+                );
             } else if pad_down(0x0001) {
-                let n = settings::page_rows(self.settings_page);
-                self.settings_row = (self.settings_row + n - 1) % n;
+                runtime_common::settings_move_row(self.settings_page, &mut self.settings_row, false);
             } else if pad_down(0x0002) {
-                let n = settings::page_rows(self.settings_page);
-                self.settings_row = (self.settings_row + 1) % n;
+                runtime_common::settings_move_row(self.settings_page, &mut self.settings_row, true);
             } else if pad_down(0x0004) || pad_down(0x0008) || pad_down(0x1000) {
                 let left = pad_down(0x0004);
                 if self.settings_page == settings::ROOT {
@@ -1449,16 +1326,7 @@ impl AppState {
         if let Some((page, row, dir)) = apply {
             self.apply_setting(page, row, dir);
         }
-        if self.prefs != before_prefs {
-            self.prefs_saved = self.prefs.save();
-            if before_prefs.notifications && !self.prefs.notifications {
-                self.queue.clear();
-                self.toast = None;
-                send_audio(AudioCmd::Stop);
-            } else if !self.prefs.sound || self.prefs.volume == 0 {
-                send_audio(AudioCmd::Stop);
-            }
-        }
+        self.save_and_sync_prefs(before_prefs);
 
         self.prev_pads.insert(slot, cur);
         if self.list_open || chord_busy {
@@ -1521,23 +1389,7 @@ impl AppState {
                             } else if let Some(row) = row {
                                 let before = self.prefs;
                                 match row {
-                                    0..=5 => {
-                                        self.capture_settings = row / 2;
-                                        if row % 2 == 0 {
-                                            self.pad_capture =
-                                                Some((Instant::now(), PadCapture::default()));
-                                            self.hub.remap_text = Some(
-                                                tr("Press buttons...", "Pressione os botões...")
-                                                    .into(),
-                                            );
-                                        } else {
-                                            self.capture = self.key_capture();
-                                            self.hub.remap_text = Some(
-                                                tr("Press keys...", "Pressione as teclas...").into(),
-                                            );
-                                        }
-                                        self.capture_error = false;
-                                    }
+                                    0..=5 => self.start_remap(row),
                                     7 | 8 => self.apply_pause_setting(row, 1),
                                     // Only the arrows change the value; anywhere else the
                                     // click just selects the row (same areas as on Windows).
@@ -1557,16 +1409,7 @@ impl AppState {
                                     17 => self.apply_setting(3, settings::FOLDER_ROW, 1),
                                     _ => {}
                                 }
-                                if self.prefs != before {
-                                    self.prefs_saved = self.prefs.save();
-                                    if before.notifications && !self.prefs.notifications {
-                                        self.queue.clear();
-                                        self.toast = None;
-                                        send_audio(AudioCmd::Stop);
-                                    } else if !self.prefs.sound || self.prefs.volume == 0 {
-                                        send_audio(AudioCmd::Stop);
-                                    }
-                                }
+                                self.save_and_sync_prefs(before);
                             } else if self.hub.click(hx, hy, &self.progress, ps, true)
                                 == Outcome::Back
                             {
@@ -1666,13 +1509,8 @@ impl AppState {
     fn apply_setting(&mut self, page: usize, row: usize, dir: i32) {
         match (page, row) {
             (3, settings::THEME_ROW) | (3, settings::INTERFACE_RESET_ROW) => {
-                if row == settings::THEME_ROW {
-                    self.themes.step(dir);
-                } else {
-                    self.themes.select(None);
-                    self.prefs.change_page(page, row, dir);
-                }
-                self.prefs_saved = settings::save_theme(self.themes.selection());
+                self.prefs_saved =
+                    runtime_common::apply_theme_setting(row, dir, &mut self.prefs, &mut self.themes);
             }
             (3, settings::FOLDER_ROW) => {
                 self.theme_folder_error = crate::theme_store::prepare_folder(&state::dir()).is_err();
@@ -2027,14 +1865,17 @@ fn render_shared_overlay(g: &mut AppState, ov: &Overlay) {
             if let Some(c) = draw::toast_with_preview(t.id, None, ts, t.preview, &theme) {
                 let (tw, th) = (c.w as f32 / downscale, c.h as f32 / downscale);
                 let margin = 24.0 * ts / downscale;
-                let (ox, oy) = match g.prefs.corner {
-                    1 => (sw - tw - margin, sh - th - margin),
-                    2 => (margin, sh - th - margin),
-                    3 => (margin, margin),
-                    4 => ((sw - tw) * 0.5, margin),
-                    5 => ((sw - tw) * 0.5, sh - th - margin),
-                    _ => (sw - tw - margin, margin),
-                };
+                let (ox, oy) = runtime_common::toast_origin(
+                    0,
+                    0,
+                    sw.round() as i32,
+                    sh.round() as i32,
+                    tw.round() as i32,
+                    th.round() as i32,
+                    margin.round() as i32,
+                    g.prefs.notification_corner(),
+                );
+                let (ox, oy) = (ox as f32, oy as f32);
                 let mut slot = g.toast_canvas.take();
                 blit_canvas(
                     ov,

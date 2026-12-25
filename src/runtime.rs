@@ -15,8 +15,10 @@ mod stick_nav;
 mod input_lock;
 #[path="isolated_toast.rs"]
 mod isolated_toast;
-#[path="console_audio.rs"]
-mod console_audio;
+use crate::console_audio;
+use crate::runtime_common::{
+    self, RVA_SET_BODY_BYTES, RVA_SET_BODY_STRING, SLOT_SET_BODY_BYTES, SLOT_SET_BODY_STRING,
+};
 #[path="pause_audio_r38.rs"]
 mod pause_audio_r38;
 use crate::state::{self, Progress};
@@ -26,26 +28,11 @@ use std::io::Write;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-// Import slot RVAs in game_scarlett_master.exe (libHttpClient.GDK.dll thunks), see iat-notes.txt.
-const SLOT_SET_BODY_BYTES: usize = 0x6794070;
-const SLOT_SET_BODY_STRING: usize = 0x6794078;
-// Exports of libhttpclient.gdk.dll: both slots must lead into one libHttpClient image at these
-// offsets, else this is another game or library build and nothing is touched.
-const RVA_SET_BODY_BYTES: usize = 0x2d10;
-const RVA_SET_BODY_STRING: usize = 0x5c00;
+use std::time::{Duration, Instant};
 
 static TX: OnceLock<Mutex<Sender<(u32, u32)>>> = OnceLock::new();
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
-static BODY_BYTES_CALLS: AtomicUsize = AtomicUsize::new(0);
-static BODY_STRING_CALLS: AtomicUsize = AtomicUsize::new(0);
-static PROGRESS_BODIES: AtomicUsize = AtomicUsize::new(0);
-static VALID_EVENTS: AtomicUsize = AtomicUsize::new(0);
-static UNPARSED_BODIES: AtomicUsize = AtomicUsize::new(0);
-fn capture_stats() -> [usize; 5] {
-    [&BODY_BYTES_CALLS, &BODY_STRING_CALLS, &PROGRESS_BODIES, &VALID_EVENTS, &UNPARSED_BODIES].map(|v| v.load(Ordering::Relaxed))
-}
+fn capture_stats() -> [usize; 5] { runtime_common::capture_stats() }
 static ORIG_BYTES: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STRING: AtomicUsize = AtomicUsize::new(0);
 
@@ -64,28 +51,15 @@ pub fn log(line: &str) {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    runtime_common::now_secs()
 }
 
 fn on_body(b: &[u8]) {
-    // Only achievement bodies are parsed; everything else passes untouched.
-    if b.len() > 64 * 1024 || !b.windows(14).any(|w| w == b"progressUpdate") {
-        return;
-    }
-    PROGRESS_BODIES.fetch_add(1, Ordering::Relaxed);
-    let updates = std::str::from_utf8(b).map(state::parse_update).unwrap_or_default();
-    if updates.is_empty() { UNPARSED_BODIES.fetch_add(1, Ordering::Relaxed); }
-    if let Some(tx) = TX.get() {
-        for u in updates {
-            if tx.lock().is_ok_and(|t| t.send(u).is_ok()) {
-                VALID_EVENTS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
+    runtime_common::on_body(b, TX.get());
 }
 
 unsafe extern "system" fn set_body_bytes(call: *mut c_void, body: *const u8, size: u32) -> i32 {
-    BODY_BYTES_CALLS.fetch_add(1, Ordering::Relaxed);
+    runtime_common::record_body_bytes_call();
     if !body.is_null() && size <= 64 * 1024 {
         on_body(std::slice::from_raw_parts(body, size as usize));
     }
@@ -94,7 +68,7 @@ unsafe extern "system" fn set_body_bytes(call: *mut c_void, body: *const u8, siz
 }
 
 unsafe extern "system" fn set_body_string(call: *mut c_void, body: *const c_char) -> i32 {
-    BODY_STRING_CALLS.fetch_add(1, Ordering::Relaxed);
+    runtime_common::record_body_string_call();
     if !body.is_null() {
         on_body(CStr::from_ptr(body).to_bytes());
     }
@@ -325,7 +299,7 @@ fn new_window(class: &[u16], interactive: bool) -> HANDLE {
 fn chime(volume: f32) -> Vec<u8> {
     let rate = 44100u32;
     let n = (rate as f32 * 1.1) as usize;
-    let mut pcm = Vec::with_capacity(n * 2);
+    let mut pcm = Vec::with_capacity(n);
     for i in 0..n {
         let t = i as f32 / rate as f32;
         let note = |start: f32, f: f32| {
@@ -335,23 +309,9 @@ fn chime(volume: f32) -> Vec<u8> {
             env * ((std::f32::consts::TAU * f * u).sin() + 0.3 * (std::f32::consts::TAU * 2.0 * f * u).sin())
         };
         let v = 0.22 * volume * (note(0.0, 987.8) + note(0.11, 1318.5));
-        pcm.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32000.0) as i16).to_le_bytes());
+        pcm.push((v.clamp(-1.0, 1.0) * 32000.0) as i16);
     }
-    let mut w = Vec::new();
-    w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
-    w.extend_from_slice(b"WAVEfmt ");
-    w.extend_from_slice(&16u32.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&rate.to_le_bytes());
-    w.extend_from_slice(&(rate * 2).to_le_bytes());
-    w.extend_from_slice(&2u16.to_le_bytes());
-    w.extend_from_slice(&16u16.to_le_bytes());
-    w.extend_from_slice(b"data");
-    w.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-    w.extend_from_slice(&pcm);
-    w
+    console_audio::encode_pcm16_wav(rate, &pcm)
 }
 
 // XInputGetStateEx (ordinal 100) uses the same XINPUT_STATE layout as
@@ -414,12 +374,7 @@ const TOAST_OUT: f32 = 0.22;
 /// Top-left of a `w` x `h` toast in `area`, `margin` in from the edges of `corner`. The caller
 /// checks that the toast fits in `area`.
 fn toast_origin(area: RECT, w: i32, h: i32, margin: i32, corner: crate::settings::Corner) -> (i32, i32) {
-    use crate::settings::Corner;
-    let right = matches!(corner, Corner::TopRight | Corner::BottomRight);
-    let bottom = matches!(corner, Corner::BottomLeft | Corner::BottomRight | Corner::BottomCenter);
-    let x = if matches!(corner,Corner::TopCenter|Corner::BottomCenter) { area.left+(area.right-area.left-w)/2 } else if right { (area.right-w-margin).max(area.left) } else { (area.left+margin).min(area.right-w) };
-    let y = if bottom { (area.bottom-h-margin).max(area.top) } else { (area.top+margin).min(area.bottom-h) };
-    (x, y)
+    runtime_common::toast_origin(area.left, area.top, area.right, area.bottom, w, h, margin, corner)
 }
 
 /// The client area that a toast uses: without the open panel, if the toast still fits there.
@@ -469,11 +424,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
     log(&format!("overlay windows: toast={} list={}", !toast_win.is_null(), !list_win.is_null()));
 
     let path = state::file();
-    let first_run = !path.exists();
-    let (mut progress, mut unread) = match Progress::load(&path) {
-        Ok(p) => (p, false),
-        Err(e) => { log(&format!("progress unreadable: {e}; file kept, merged before the next save")); (Progress::new(), true) }
-    };
+    let (mut progress, first_run, mut unread) = runtime_common::load_progress(&path, log);
     let (n, score) = progress.unlocked();
     log(&format!("loaded {n} unlocked, {score} G{}", if first_run { " (first run: no prior local progress; origin of events not yet known)" } else { "" }));
     let mut save_pending = unread; // retry the read, then merge
@@ -603,28 +554,15 @@ fn ui(rx: Receiver<(u32, u32)>) {
             let stats = capture_stats();
             if previous_stats != Some(stats) {
                 previous_stats = Some(stats);
-                log(&format!("capture stats: bytes_calls={} string_calls={} progress_bodies={} valid_events={} unparsed_bodies={}", stats[0], stats[1], stats[2], stats[3], stats[4]));
+                log(&runtime_common::format_capture_stats(stats));
             }
         }
         // updates from the game
-        let mut changed = false;
-        while let Ok((id, pct)) = rx.try_recv() {
-            if !(1..=crate::state::COUNT as u32).contains(&id) {
-                continue;
-            }
-            let before = progress.items.get(id as usize - 1).copied();
-            let newly = progress.apply(id, pct, now());
-            let updated = progress.items.get(id as usize - 1).copied() != before;
-            changed |= updated;
-            if updated { log(&format!("achievement event: id={id} percent={pct}")); }
-            if newly {
-                log(&format!("unlocked id={id}; first observed locally (new vs historical not distinguishable)"));
-                if prefs.notifications { queue.push_back((id as usize - 1,false)); }
-            }
-        }
+        let (changed, newly_queued) = runtime_common::drain_progress_events(&rx, &mut progress, prefs.notifications, log);
+        for item in newly_queued { queue.push_back(item); }
         if changed { save_pending = true; list_dirty = true; }
         if save_pending && Instant::now() >= save_retry {
-            match progress.save(&path, &mut unread) {
+            match runtime_common::save_progress_atomic(&path, &mut progress, &mut unread) {
                 Ok(()) => { save_pending = false; list_dirty = true; log("progress saved"); }
                 Err(e) => { log(&format!("progress save failed: {e}; retry in 5s")); save_retry = Instant::now() + Duration::from_secs(5); }
             }
@@ -662,9 +600,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
         // Native UI input, independently edge-triggered for each controller/key chord.
         let key = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
         let ctrl=key(0x11); let shift=key(0x10); let alt=key(0x12); let win=key(0x5b)||key(0x5c);
-        let keys = [ctrl&&shift&&!alt&&!win&&key(0x77),key(0x21),key(0x22),ctrl&&shift&&alt&&key(0x54),
-            ctrl&&!shift&&!alt&&!win&&key(0x7b),!ctrl&&!shift&&!alt&&!win&&key(0x77),!ctrl&&!shift&&!alt&&!win&&key(0x78),ctrl&&!shift&&!alt&&!win&&key(0x77),
-            key(0x75),key(0x26),key(0x28),key(0x25),key(0x27),key(0x0d),key(0x09),ctrl&&shift&&alt&&!win&&key(0x77),key(0x1b),key(0x08)];
+        let keys = runtime_common::build_ui_keys(ctrl, shift, alt, win, key);
         let pressed = |i: usize| focused && keys[i] && !prev_keys[i];
         let b = pad.buttons();
         let native_quiet=native_suspended||native_resume_wait;
@@ -785,8 +721,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 let before=c.pending;
                 match c.sample(b) {
                     cfg::PadResult::Wait=>{pad_capture=Some((start,c));if c.pending!=before {list_dirty=true;}},
-                    cfg::PadResult::Save(mask)=>{let mut next=prefs;match capture_settings {1=>next.achievements_pad=mask,2=>next.settings_pad=mask,_=>next.controller=mask};
-                        if next.shortcuts_valid(){prefs=next;pad_capture=None;capture_error=false;}else{pad_capture=Some((start,c));capture_error=true;}list_dirty=true;},
+                    cfg::PadResult::Save(mask)=>{if runtime_common::apply_pad_binding(&mut prefs,capture_settings,mask){pad_capture=None;capture_error=false;}else{pad_capture=Some((start,c));capture_error=true;}list_dirty=true;},
                     cfg::PadResult::Cancel=>{pad_capture=None;capture_error=false;list_dirty=true;},
                     cfg::PadResult::Invalid=>{pad_capture=Some((start,c));capture_error=true;list_dirty=true;},
                 }
@@ -800,12 +735,11 @@ fn ui(rx: Receiver<(u32, u32)>) {
                     if down.is_empty()&&mods==0&&!win&&!key(0x0d){capture=Some((start,true,None));list_dirty=true;}
                 } else if let Some(code)=pending {
                     if !key((code&255) as i32)&&mods==0&&!win {
-                        let mut next=prefs;match capture_settings {1=>next.achievements_key=code,2=>next.settings_key=code,_=>next.shortcut=code};
-                        if next.shortcuts_valid(){prefs=next;capture=None;capture_error=false;}else{capture=Some((start,true,None));capture_error=true;}list_dirty=true;
+                        if runtime_common::apply_key_binding(&mut prefs,capture_settings,code){capture=None;capture_error=false;}else{capture=Some((start,true,None));capture_error=true;}list_dirty=true;
                     }
                 } else if down.len()==1&&!win {
                     let code=mods|down[0];
-                    if (if capture_settings!=0{cfg::valid_settings_key(code)}else{cfg::valid_shortcut(code)}) {capture=Some((start,true,Some(code)));capture_error=false;list_dirty=true;}
+                    if runtime_common::is_valid_capture_key(capture_settings,code) {capture=Some((start,true,Some(code)));capture_error=false;list_dirty=true;}
                     else if !capture_error {capture_error=true;list_dirty=true;}
                 }
             }
@@ -826,9 +760,8 @@ fn ui(rx: Receiver<(u32, u32)>) {
             use draw::NavTarget;
             let current=if hub_open{1}else if settings_open{2}else{0};
             let target=if let Some(target)=nav_click{target}else if settings_pressed||settings_pad_pressed{NavTarget::Next}else if achievements_pressed||achievements_pad_pressed{NavTarget::Previous}else{NavTarget::Tab(current)};
-            let next=target.resolve(current);
-            if next!=current || (next==2&&settings_page!=cfg::ROOT){
-                hub.leave();hub_open=next==1;settings_open=next==2;settings_page=cfg::ROOT;settings_row=0;list_dirty=true;
+            if let Some(next)=runtime_common::apply_nav_target(current,target,&mut hub_open,&mut settings_open,&mut settings_page,&mut settings_row){
+                hub.leave();list_dirty=true;
                 log(&format!("achievement navigation: {current} -> {next}"));
             }
         } else if list_open && hub_open {
@@ -867,7 +800,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                             }else if hub.remap_footer(x,y)==Some(true){target=hub.pause_settings_row();}else{let _=hub.click(x,y,&progress,ps,can_type);}
                         }else{target=hub.pause_settings_row();dir=if pressed(11)||nav_down(0x4){-1}else{1};}
                         if let Some((i,t))=slider{match i{9=>prefs.volume=(t*4.).round() as usize,_=>{}}}
-                        if let Some(i)=target{match i{0..=5=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){hub_remap=Some((Instant::now(),i,false,cfg_remap::Candidate::Empty,cfg::PadCapture::default()));hub.remap_text=Some(if i%2==0{crate::locale::interface("Press a button...")}else{crate::locale::interface("Press a key...")}.into());}},6=>apply=Some((1,6,dir)),7=>apply=Some((2,0,dir)),8=>apply=Some((2,1,dir)),9=>apply=Some((2,2,dir)),10=>apply=Some((2,4,dir)),11=>apply=Some((2,5,dir)),12=>apply=Some((2,6,dir)),13=>apply=Some((2,7,dir)),14=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){preview_requested=true;}},15=>apply=Some((3,5,dir)),16=>apply=Some((3,cfg::THEME_ROW,dir)),17=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){apply=Some((3,cfg::FOLDER_ROW,dir));}},_=>{}}}
+                        if let Some(i)=target{match i{0..=5=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){hub_remap=Some((Instant::now(),i,false,cfg_remap::Candidate::Empty,cfg::PadCapture::default()));hub.remap_text=Some(if i%2==0{crate::locale::interface("Press a button...")}else{crate::locale::interface("Press a key...")}.into());}},14=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){preview_requested=true;}},16=>apply=Some((3,cfg::THEME_ROW,dir)),17=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){apply=Some((3,cfg::FOLDER_ROW,dir));}},_=>{if let Some((page,row))=runtime_common::pause_setting_mapping(i){apply=Some((page,row,dir));}}}}
                         HO::Changed
                     }
                     else if let Some((x,y))=hub_clicked{hub.click(x,y,&progress,ps,can_type)}
@@ -928,8 +861,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 use crate::settings as cfg;
                 let back=pressed(17)||(pressed(16)&&input_lock::installed())||pad_down(0x2000);
                 if back {
-                    if settings_page==cfg::ROOT {settings_open=false;settings_row=0;}
-                    else {settings_row=settings_page-1;settings_page=cfg::ROOT;}
+                    runtime_common::settings_back(&mut settings_open,&mut settings_page,&mut settings_row);
                     list_dirty=true;
                 } else if let Some((x,y))=clicked {
                     if (8.0..336.0).contains(&x) {
@@ -945,9 +877,9 @@ fn ui(rx: Receiver<(u32, u32)>) {
                         }
                     }
                 } else if pressed(9)||nav_down(0x1) {
-                    settings_row=(settings_row+cfg::page_rows(settings_page)-1)%cfg::page_rows(settings_page);list_dirty=true;
+                    runtime_common::settings_move_row(settings_page,&mut settings_row,false);list_dirty=true;
                 } else if pressed(10)||pressed(14)||nav_down(0x2) {
-                    settings_row=(settings_row+1)%cfg::page_rows(settings_page);list_dirty=true;
+                    runtime_common::settings_move_row(settings_page,&mut settings_row,true);list_dirty=true;
                 } else if pressed(11)||pressed(12)||pressed(13)||nav_down(0x4)||nav_down(0x8)||pad_down(0x1000) {
                     let left=pressed(11)||nav_down(0x4);
                     if settings_page==cfg::ROOT {
@@ -974,8 +906,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
         if let Some((page,row,dir))=apply {
             match (page,row) {
                 (3,cfg::THEME_ROW)|(3,cfg::INTERFACE_RESET_ROW) => {
-                    if row==cfg::THEME_ROW {themes.step(dir);} else {themes.select(None); prefs.change_page(page,row,dir);}
-                    prefs_saved=crate::settings::save_theme(themes.selection());
+                    prefs_saved=runtime_common::apply_theme_setting(row,dir,&mut prefs,&mut themes);
                     log(&format!("theme selected: {:?}; registry saved={prefs_saved}",themes.selection()));
                 }
                 (3,cfg::FOLDER_ROW) => {
@@ -1189,7 +1120,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
         if toast.is_none() && pending_console.is_none() && web_clip.is_none() {
             if let (true, Some((id,preview)), Some(r)) = (focused, queue.front().copied(), rect) {
                 queue.pop_front();
-                let variant=if preview{prefs.preview_variant()}else{crate::data::LIST.get(id).and_then(|a|draw::console_clip::unlock_variant(prefs.effective_notification(),a.1))};
+                let variant=runtime_common::toast_variant_for(id,preview,&prefs);
                 if let Some(v)=variant {
                     pending_console=Some((id,preview,v.to_owned(),Instant::now()+Duration::from_secs(40)));
                     log(&format!("FIX13 console queued: {v} id={} preview={preview}",id+1));

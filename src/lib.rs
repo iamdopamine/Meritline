@@ -27,11 +27,12 @@ mod pad_reports;
 
 pub mod ui_language;
 
-#[cfg(not(windows))]
-pub mod pengvin_abi;
+pub mod console_audio;
+
+pub mod runtime_common;
 
 #[cfg(not(windows))]
-pub mod console_audio;
+pub mod pengvin_abi;
 
 #[cfg(not(windows))]
 pub mod linux_runtime;
