@@ -1137,7 +1137,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
             input_lock::set(std::ptr::null_mut());release_deadline=None;
         } else if let Some(deadline)=release_deadline {
             let held=pad.buttons().iter().any(|v|*v&cfg::DIGITAL!=0)
-                || key((prefs.shortcut&255) as i32)||key((prefs.settings_key&255) as i32)||key((prefs.achievements_key&255) as i32)||key(0x1b)||key(0x11)||key(0x10)||key(0x12)||key(0x0d)||key(0x01);
+                || key((prefs.shortcut&255) as i32)||key((prefs.settings_key&255) as i32)||key((prefs.achievements_key&255) as i32)||key(0x1b)||key(0x08)||key(0x11)||key(0x10)||key(0x12)||key(0x0d)||key(0x01);
             if !held||Instant::now()>=deadline {
                 if held {log("input lock: release timeout; fail open");}
                 input_lock::set(std::ptr::null_mut());release_deadline=None;
