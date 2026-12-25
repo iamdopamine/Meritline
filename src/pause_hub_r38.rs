@@ -504,7 +504,7 @@ fn settings_preview(a:&mut Paint,hub:&Hub,p:&crate::settings::Preferences,contro
     for group in 0..3 { rows.extend(match group{
         0=>vec![(tr("Open / close overlay"),cfg::controller_name(p.controller)),(tr("Keyboard"),cfg::shortcut_name(p.shortcut)),(crate::locale::interface("Previous tab"),cfg::controller_name(p.achievements_pad)),(tr("Keyboard"),cfg::shortcut_name(p.achievements_key)),(crate::locale::interface("Next tab"),cfg::controller_name(p.settings_pad)),(tr("Keyboard"),cfg::shortcut_name(p.settings_key)),(tr("Controller icons"),p.prompt_label().into())],
         1=>vec![(tr("Unlock notifications"),on(p.notifications).into()),(tr("Notification sound"),on(p.sound).into()),(tr("Volume"),format!("{}%",p.volume_pct())),(tr("Notification position"),p.position_label().into()),(tr("Notification duration"),format!("{} s",p.notification_seconds())),(crate::locale::interface("Notification style"),p.notification_label().into()),(crate::locale::interface("Test variant"),p.preview_label().into()),(tr("Test notification"),String::new())],
-        _=>vec![(crate::locale::interface("Interface style"),p.interface_label().into()),(tr("Theme"),crate::locale::theme_name(&theme.name).to_owned()),(tr("Open themes folder"),String::new())],
+        _=>vec![(crate::locale::interface("Interface style"),p.interface_label().into()),(tr("Theme"),crate::locale::theme_name(&theme.name).to_owned()),(tr("Open themes folder"),String::new()),(tr("Navigation sound"),on(p.nav_sound).into())],
     }); }
     let descriptions=[
         ("Choose the controller button used to open and close the Meritline overlay.","Defina o botão do controle utilizado para abrir e fechar o painel da Meritline."),
@@ -525,6 +525,7 @@ fn settings_preview(a:&mut Paint,hub:&Hub,p:&crate::settings::Preferences,contro
         ("Choose the interface style.","Escolha o estilo da interface."),
         ("Choose the appearance of Meritline.","Escolha a aparência da Meritline."),
         ("Open the folder containing themes.","Abra a pasta que contém os temas."),
+        ("Play a sound when moving in the Hub.","Reproduza um som ao navegar no Hub."),
 ];
     if let Some(value)=&hub.remap_text { if hub.settings_selected<6 { rows[hub.settings_selected].1=value.clone(); } }
     let start=layout::settings_start(hub.settings_selected);
@@ -546,8 +547,8 @@ fn settings_preview(a:&mut Paint,hub:&Hub,p:&crate::settings::Preferences,contro
             a.rect(x+1.5,mid-4.5,(w-3.)*t,9.,0.,rgb(0xF48DB7));
             a.rect(x+w*t-2.5,mid-10.,5.,20.,0.,rgb(0x302638));a.rect(x+w*t-1.,mid-8.,2.,16.,0.,rgb(0xF48DB7));
             label(a,&regular,&rows[i].1,850.,y,125.,72.,26.,ink,DT_RIGHT,false);
-        }else if matches!(i,7|8){
-            let enabled=if i==7{p.notifications}else{p.sound};
+        }else if matches!(i,7|8|18){
+            let enabled=match i{7=>p.notifications,8=>p.sound,_=>p.nav_sound};
             label(a,&regular,&rows[i].1,730.,y,150.,72.,26.,ink,DT_RIGHT,false);
             let track=if enabled{rgb(0xE88AB1)}else{rgb(0x89788D)};
             let linear=|v:u8|{let x=v as f32/255.;if x<=0.04045{x/12.92}else{((x+0.055)/1.055).powf(2.4)}};
@@ -571,7 +572,9 @@ fn settings_preview(a:&mut Paint,hub:&Hub,p:&crate::settings::Preferences,contro
     let i=hub.settings_selected.min(rows.len()-1);
     label(a,&heading(),rows[i].0,1170.,179.,696.,48.,32.,fg,0,false);
     fade_rect(a,1170.,231.,696.,2.,0xF4A3D0,255,0,0.);
-    wrapped(a,&regular,crate::locale::interface(descriptions[i].0),1170.,253.,696.,150.,27.,fg);
+    let mut description=crate::locale::interface(descriptions[i].0).to_owned();
+    if i<2 {description.push(' ');description.push_str(tr("Left or right turns it off or on."));}
+    wrapped(a,&regular,&description,1170.,253.,696.,190.,27.,fg);
     list_counter(a,i+1,rows.len(),895.);
 
     if hub.remap_text.is_some(){footer(a,hub,None,crate::locale::interface("Cancel"),select,back,controller);}else{footer(a,hub,if hub.settings_selected<6{Some(crate::locale::interface("Change"))}else{None},back_label,select,back,controller);}

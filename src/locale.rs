@@ -126,7 +126,7 @@ mod catalog_tests {
             let key=cols[0]; assert!(seen.insert(key));
             for l in ALL { assert_eq!(interface_for(l,key),cols[column(l)]); }
         }
-        assert_eq!(seen.len(),150);
+        assert_eq!(seen.len(),153);
         for (name,fr) in [("Classic","Classique"),("Dusk","Crépuscule"),("Midnight","Minuit")] { assert_eq!(interface_for(Locale::Fr,name),fr); }
         assert_eq!(theme_name("Mon thème"),"Mon thème");
         assert_eq!(interface_for(Locale::Pt,"Settings"),"Configurações");

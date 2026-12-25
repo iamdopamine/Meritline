@@ -780,6 +780,7 @@ impl AppState {
 
     fn apply_pause_setting(&mut self, row: usize, dir: i32) {
         match row {
+            0 | 1 => self.prefs.toggle_overlay_binding(row),
             6 => self.prefs.change_page(1, 6, dir),
             7 => self.prefs.change_page(2, 0, dir),
             8 => self.prefs.change_page(2, 1, dir),
@@ -789,6 +790,7 @@ impl AppState {
             12 => self.prefs.change_page(2, 6, dir),
             13 => self.prefs.change_page(2, 7, dir),
             15 => self.prefs.change_page(3, 5, dir),
+            18 => self.prefs.change_page(3, 7, dir),
             16 => {
                 self.themes.step(dir);
                 let _ = settings::save_theme(self.themes.name());
@@ -827,8 +829,8 @@ impl AppState {
             key(0x28),
             key(0x25),
             key(0x27),
-            key(0x0d),
-            key(0x09),
+            !alt && key(0x0d),
+            !alt && key(0x09),
             ctrl && shift && alt && !win && key(0x77),
             key(0x1b),
             key(0x08),
@@ -984,7 +986,7 @@ impl AppState {
                         }
                         self.capture_error = false;
                     }
-                    7 | 8 => pause_apply = Some((self.hub.settings_selected, 1)),
+                    7 | 8 | 18 => pause_apply = Some((self.hub.settings_selected, 1)),
                     14 => preview_requested = true,
                     17 => apply = Some((3, settings::FOLDER_ROW, 1)),
                     _ => {}
@@ -1320,7 +1322,7 @@ impl AppState {
                         }
                         self.capture_error = false;
                     }
-                    7 | 8 => self.apply_pause_setting(self.hub.settings_selected, 1),
+                    7 | 8 | 18 => self.apply_pause_setting(self.hub.settings_selected, 1),
                     14 => preview_requested = true,
                     17 => apply = Some((3, settings::FOLDER_ROW, 1)),
                     _ => {}
@@ -1494,7 +1496,7 @@ impl AppState {
                                         }
                                         self.capture_error = false;
                                     }
-                                    7 | 8 => self.apply_pause_setting(row, 1),
+                                    7 | 8 | 18 => self.apply_pause_setting(row, 1),
                                     6 | 10..=13 | 15 | 16 => {
                                         let dir = if hx < 959.0 { -1 } else { 1 };
                                         self.apply_pause_setting(row, dir);

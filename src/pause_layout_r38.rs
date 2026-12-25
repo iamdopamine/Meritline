@@ -20,7 +20,7 @@ pub const TAB_TEXT:f32=27.;
 pub const TAB_NEXT_X:f32=1299.;
 pub const SUPPORT_TAB:usize=5;
 pub const SETTINGS_TAB:usize=4;
-pub const SETTINGS_ROWS:usize=18;
+pub const SETTINGS_ROWS:usize=19;
 pub const COMMUNITY_URL:&str=include_str!("community-url.txt");
 pub const QR_SIDE:usize=410;
 

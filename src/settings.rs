@@ -73,6 +73,7 @@ pub fn valid_shortcut(code:usize)->bool {
     true
 }
 pub fn shortcut_name(code:usize)->String {
+    if code==0 {return tr("Disabled","Desativado").into();}
     let mut v=Vec::<String>::new();
     for (flag,name) in [(CTRL,"Ctrl"),(SHIFT,"Shift"),(ALT,"Alt")] {if code&flag!=0{v.push(name.into());}}
     let vk=code&255;
@@ -80,7 +81,7 @@ pub fn shortcut_name(code:usize)->String {
     v.join(" + ")
 }
 pub fn shortcut_held(code:usize,mods:usize,win:bool,key:impl Fn(i32)->bool)->bool {
-    !win && mods==(code&0x700) && key((code&255) as i32)
+    code!=0 && !win && mods==(code&0x700) && key((code&255) as i32)
 }
 // Normalized digital XInput buttons. Reserved solo navigation keys are allowed in chords.
 pub const GUIDE:u16=0x0400;
@@ -120,7 +121,9 @@ impl PadCapture {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Preferences { pub controller: u16, pub shortcut: usize, pub settings_pad:u16, pub settings_key:usize, pub achievements_pad:u16, pub achievements_key:usize, pub ps_prompts:bool, pub pause: bool, pub notifications: bool, pub sound: bool, pub volume: usize, pub scale: usize, pub opacity: usize,
+pub struct Preferences { pub controller: u16, pub shortcut: usize, pub settings_pad:u16, pub settings_key:usize, pub achievements_pad:u16, pub achievements_key:usize, pub ps_prompts:bool, pub pause: bool, pub notifications: bool, pub sound: bool,
+    /// Sounds for moving in the pause Hub. Also needs `sound`.
+    pub nav_sound: bool, pub volume: usize, pub scale: usize, pub opacity: usize,
     /// The panel is docked to the right edge of the game window instead of the left.
     pub right_side: bool,
     /// Index into `CORNERS`: where notifications show.
@@ -130,7 +133,7 @@ pub struct Preferences { pub controller: u16, pub shortcut: usize, pub settings_
 impl Default for Preferences {
     fn default() -> Self {
         let controller = GUIDE;
-        Self { controller, shortcut:DEFAULT_SHORTCUT, settings_pad:DEFAULT_SETTINGS_PAD, settings_key:DEFAULT_SETTINGS_KEY, achievements_pad:DEFAULT_ACHIEVEMENTS_PAD, achievements_key:DEFAULT_ACHIEVEMENTS_KEY, ps_prompts:false, pause:false, notifications:true, sound:true, volume:4, scale:5, opacity:4, right_side:false, corner:0, duration:DEFAULT_DURATION, interface_style:0, notification_style:0, preview_kind:0, prompt_mode:0 }
+        Self { controller, shortcut:DEFAULT_SHORTCUT, settings_pad:DEFAULT_SETTINGS_PAD, settings_key:DEFAULT_SETTINGS_KEY, achievements_pad:DEFAULT_ACHIEVEMENTS_PAD, achievements_key:DEFAULT_ACHIEVEMENTS_KEY, ps_prompts:false, pause:false, notifications:true, sound:true, nav_sound:true, volume:4, scale:5, opacity:4, right_side:false, corner:0, duration:DEFAULT_DURATION, interface_style:0, notification_style:0, preview_kind:0, prompt_mode:0 }
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -153,11 +156,11 @@ impl Preferences {
             p.shortcut=((n>>13)&0x7ff) as usize;
             p.volume=((n>>4)&7) as usize;p.scale=((n>>7)&7) as usize;p.opacity=((n>>10)&7) as usize;
         } else {return None;}
-        (valid_shortcut(p.shortcut)&&valid_controller(p.controller)&&p.volume<=4&&p.scale<=5&&p.opacity<=4).then_some(p)
+        ((p.shortcut==0||valid_shortcut(p.shortcut))&&valid_controller(p.controller)&&p.volume<=4&&p.scale<=5&&p.opacity<=4).then_some(p)
     }
     pub fn shortcuts_valid(self)->bool {
         let keys=[self.shortcut,self.settings_key,self.achievements_key];
-        if !valid_shortcut(keys[0])||!valid_settings_key(keys[1])||!valid_settings_key(keys[2])||keys[0]==keys[1]||keys[0]==keys[2]||keys[1]==keys[2]{return false;}
+        if (keys[0]!=0&&!valid_shortcut(keys[0]))||!valid_settings_key(keys[1])||!valid_settings_key(keys[2])||keys[0]==keys[1]||keys[0]==keys[2]||keys[1]==keys[2]{return false;}
         let r=self.settings_pad;let l=self.achievements_pad;
         let ctrl_conflict = |c: u16, nav: u16| if c.count_ones() > 1 { c == nav } else { pad_conflict(c, nav) };
         valid_controller(self.controller)&&valid_settings_pad(r)&&valid_settings_pad(l)
@@ -273,6 +276,7 @@ impl Preferences {
                 "achievements_key" => if let Ok(n) = v.parse::<usize>() { p.achievements_key = n; },
                 "notifications" => p.notifications = v == "true" || v == "1",
                 "sound" => p.sound = v == "true" || v == "1",
+                "nav_sound" => p.nav_sound = v == "true" || v == "1",
                 "volume" => if let Ok(n) = v.parse::<usize>() { p.volume = n.min(4); },
                 "scale" => if let Ok(n) = v.parse::<usize>() { p.scale = n.min(5); },
                 "opacity" => if let Ok(n) = v.parse::<usize>() { p.opacity = n.min(4); },
@@ -291,9 +295,10 @@ impl Preferences {
         }
         p
     }
-    fn pack_console(self)->u64 {0x4d32_0000_0000_0000 | self.corner as u64 | (self.interface_style as u64)<<3 | (self.notification_style as u64)<<6 | (self.preview_kind as u64)<<9 | (self.prompt_mode as u64)<<12}
+    fn pack_console(self)->u64 {0x4d32_0000_0000_0000 | self.corner as u64 | (self.interface_style as u64)<<3 | (self.notification_style as u64)<<6 | (self.preview_kind as u64)<<9 | (self.prompt_mode as u64)<<12 | (!self.nav_sound as u64)<<14}
     fn with_console(mut self,n:u64)->Self {
         if n>>48!=0x4d32{return self;}
+        self.nav_sound=n&(1<<14)==0;
         let (c,i,s,k,p)=((n&7) as usize,((n>>3)&7) as usize,((n>>6)&7) as usize,((n>>9)&7) as usize,((n>>12)&3) as usize);
         if c<=6&&i<=3&&s<=4&&k<=3&&p<=2 {self.corner=c;self.interface_style=i;self.notification_style=s;self.preview_kind=k;self.prompt_mode=p;}self
     }
@@ -391,6 +396,7 @@ fn write_ini(p: Preferences, theme: Option<&str>) -> bool {
         achievements_key={}\n\
         notifications={}\n\
         sound={}\n\
+        nav_sound={}\n\
         volume={}\n\
         scale={}\n\
         opacity={}\n\
@@ -409,6 +415,7 @@ fn write_ini(p: Preferences, theme: Option<&str>) -> bool {
         p.achievements_key,
         p.notifications,
         p.sound,
+        p.nav_sound,
         p.volume,
         p.scale,
         p.opacity,
@@ -481,6 +488,17 @@ pub const FOLDER_ROW:usize=4;
 pub const INTERFACE_RESET_ROW:usize=6;
 pub fn title(page:usize)->&'static str {match page {1=>tr("Controls","Controles"),2=>tr("Notifications","Notificações"),3=>tr("Interface","Interface"),4=>tr("Gameplay","Jogabilidade"),_=>tr("Settings","Configurações")}}
 impl Preferences {
+    /// Turns the controller button (row 0) or keyboard shortcut (row 1) that opens the overlay off,
+    /// or back to its default. The pause menu entry always stays available.
+    pub fn toggle_overlay_binding(&mut self,row:usize) {
+        let mut next=*self;
+        match row {
+            0=>next.controller=if self.controller==0{GUIDE}else{0},
+            1=>next.shortcut=if self.shortcut==0{DEFAULT_SHORTCUT}else{0},
+            _=>return,
+        }
+        if next.shortcuts_valid(){*self=next;}
+    }
     pub fn change_page(&mut self,page:usize,row:usize,dir:i32) {
         match (page,row) {
             (1,6)=>{self.prompt_mode=step_wrap(self.prompt_mode,3,dir);self.ps_prompts=self.ps_icons();},
@@ -493,7 +511,9 @@ impl Preferences {
             (2,5)=>self.duration=(self.duration as i32+dir).clamp(0,DURATIONS.len() as i32-1) as usize,
             (3,2)=>self.right_side = !self.right_side,
             (3,5)=>self.interface_style=step_wrap(self.interface_style,4,dir),
-            (3,6)=>{self.scale=5;self.opacity=4;self.right_side=false;self.interface_style=0;},
+            // Only the pause Hub shows this row.
+            (3,7)=>self.nav_sound=!self.nav_sound,
+            (3,6)=>{self.nav_sound=true;self.scale=5;self.opacity=4;self.right_side=false;self.interface_style=0;},
             (4,1)=>self.pause=Self::default().pause,
             (2,0..=2)=>self.change(1,row+1,dir),
             (3,0..=1)=>self.change(2,row,dir),
@@ -510,6 +530,19 @@ impl Preferences {
     #[test] fn controller_capture() {let mut c=PadCapture::default();assert_eq!(c.sample([0x1000,0,0,0]),PadResult::Wait);c.sample([0;4]);c.sample([0x100,0x200,0,0]);c.sample([0x300,0,0,0]);assert_eq!(c.sample([0;4]),PadResult::Save(0x300));assert!(!controller_edge(0x300,[0x100,0x200,0,0],[0;4]));assert!(!controller_edge(0,[0;4],[0;4]));assert_eq!(effective_controller(GUIDE,false),0);assert_eq!(effective_controller(0,false),0);}
     #[test] fn v2_migration_and_v3(){let legacy=0x4e000000u64|1|2|4|8|(4<<4)|(5<<7)|(4<<10)|((DEFAULT_SHORTCUT as u64)<<13);let mut p=Preferences::unpack(legacy).unwrap();assert_eq!(p.controller,GUIDE);assert_eq!(Preferences::unpack(legacy&!1).unwrap().controller,0);p.controller=0x300;assert_eq!(Preferences::unpack(p.pack()),Some(p));}
     #[test] fn nav_bindings(){let mut p=Preferences::default();assert!(p.shortcuts_valid());p.settings_key=CTRL|0x7b;p.settings_pad=0x4000;p.ps_prompts=true;assert_eq!(Preferences::unpack_v5(p.pack_v5()),Some(p));p.shortcut=p.settings_key;assert!(!p.shortcuts_valid());p.shortcut=DEFAULT_SHORTCUT;p.settings_pad=GUIDE;assert!(!p.shortcuts_valid());p.settings_pad=0x300;assert!(!p.shortcuts_valid());p.settings_pad=0x200;p.controller=0;assert!(p.shortcuts_valid());}
+    #[test] fn overlay_bindings_can_be_disabled(){
+        let mut p=Preferences::default();p.toggle_overlay_binding(0);p.toggle_overlay_binding(1);
+        assert_eq!((p.controller,p.shortcut),(0,0));assert!(p.shortcuts_valid());
+        assert_eq!(Preferences::unpack_v5(p.pack_v5()),Some(p));
+        assert!(!shortcut_held(0,0,false,|_|true));
+        p.toggle_overlay_binding(0);p.toggle_overlay_binding(1);assert_eq!(p,Preferences::default());
+    }
+    #[test] fn nav_sound_is_saved(){
+        let mut p=Preferences::default();assert!(p.with_console(0x4d32_0000_0000_0000).nav_sound);
+        p.change_page(3,7,1);assert!(!p.nav_sound&&p.sound);
+        assert!(!Preferences::default().with_console(p.pack_console()).nav_sound);
+        p.change_page(3,INTERFACE_RESET_ROW,1);assert!(p.nav_sound);
+    }
     #[test] fn old_nav_migrates(){let mut p=Preferences::default();p.settings_pad=0x8000;p.settings_key=0x75;p.volume=2;let q=Preferences::unpack_v4(p.pack_v4()).unwrap().migrate_nav();assert_eq!(q.settings_pad,DEFAULT_SETTINGS_PAD);assert_eq!(q.settings_key,DEFAULT_SETTINGS_KEY);assert_eq!(q.volume,2);assert!(q.shortcuts_valid());}
     #[test] fn grouped_controls_hit_areas(){
         for page in 0..=4 {for row in 0..page_rows(page) {

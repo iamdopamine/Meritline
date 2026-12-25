@@ -665,11 +665,11 @@ fn ui(rx: Receiver<(u32, u32)>) {
         let ctrl=key(0x11); let shift=key(0x10); let alt=key(0x12); let win=key(0x5b)||key(0x5c);
         let keys = [ctrl&&shift&&!alt&&!win&&key(0x77),key(0x21),key(0x22),ctrl&&shift&&alt&&key(0x54),
             ctrl&&!shift&&!alt&&!win&&key(0x7b),!ctrl&&!shift&&!alt&&!win&&key(0x77),!ctrl&&!shift&&!alt&&!win&&key(0x78),ctrl&&!shift&&!alt&&!win&&key(0x77),
-            key(0x75),key(0x26),key(0x28),key(0x25),key(0x27),key(0x0d),key(0x09),ctrl&&shift&&alt&&!win&&key(0x77),key(0x1b),key(0x08)];
+            key(0x75),key(0x26),key(0x28),key(0x25),key(0x27),!alt&&key(0x0d),!alt&&key(0x09),ctrl&&shift&&alt&&!win&&key(0x77),key(0x1b),key(0x08)];
         let pressed = |i: usize| focused && keys[i] && !prev_keys[i];
         let b = pad.buttons();
         let native_quiet=native_suspended||native_resume_wait;
-        nav_sound.set_active(list_open&&native_pause_origin&&focused&&rect.is_some()&&!native_quiet&&prefs.sound&&prefs.volume>0);
+        nav_sound.set_active(list_open&&native_pause_origin&&focused&&rect.is_some()&&!native_quiet&&prefs.sound&&prefs.nav_sound&&prefs.volume>0);
         if native_resume_wait&&focused&&rect.is_some()&&
             b.iter().all(|v|*v==0)&&keys.iter().all(|v|!*v)&&!key(0x72)&&!ctrl&&!shift&&!alt&&!win{
             native_resume_wait=false;
@@ -864,11 +864,11 @@ fn ui(rx: Receiver<(u32, u32)>) {
                             if let Some(i)=hub.pause_settings_click(x,y){
                                 if i<6{target=Some(i);}
                                 else if i==9&& (640. ..=845.).contains(&x){slider=Some((i,((x-650.)/185.).clamp(0.,1.)));}
-                                else if matches!(i,7|8|14|17)|| (matches!(i,6|10|11|12|13|15|16)&&x>=920.){target=Some(i);dir=if x<960.&&matches!(i,6|10|11|12|13|15|16){-1}else{1};}
+                                else if matches!(i,7|8|14|17|18)|| (matches!(i,6|10|11|12|13|15|16)&&x>=920.){target=Some(i);dir=if x<960.&&matches!(i,6|10|11|12|13|15|16){-1}else{1};}
                             }else if hub.remap_footer(x,y)==Some(true){target=hub.pause_settings_row();}else{let _=hub.click(x,y,&progress,ps,can_type);}
                         }else{target=hub.pause_settings_row();dir=if pressed(11)||nav_down(0x4){-1}else{1};}
                         if let Some((i,t))=slider{match i{9=>prefs.volume=(t*4.).round() as usize,_=>{}}}
-                        if let Some(i)=target{match i{0..=5=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){hub_remap=Some((Instant::now(),i,false,cfg_remap::Candidate::Empty,cfg::PadCapture::default()));hub.remap_text=Some(if i%2==0{crate::locale::interface("Press a button...")}else{crate::locale::interface("Press a key...")}.into());}},6=>apply=Some((1,6,dir)),7=>apply=Some((2,0,dir)),8=>apply=Some((2,1,dir)),9=>apply=Some((2,2,dir)),10=>apply=Some((2,4,dir)),11=>apply=Some((2,5,dir)),12=>apply=Some((2,6,dir)),13=>apply=Some((2,7,dir)),14=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){preview_requested=true;}},15=>apply=Some((3,5,dir)),16=>apply=Some((3,cfg::THEME_ROW,dir)),17=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){apply=Some((3,cfg::FOLDER_ROW,dir));}},_=>{}}}
+                        if let Some(i)=target{match i{0..=5=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){hub_remap=Some((Instant::now(),i,false,cfg_remap::Candidate::Empty,cfg::PadCapture::default()));hub.remap_text=Some(if i%2==0{crate::locale::interface("Press a button...")}else{crate::locale::interface("Press a key...")}.into());}else{prefs.toggle_overlay_binding(i);}},6=>apply=Some((1,6,dir)),7=>apply=Some((2,0,dir)),8=>apply=Some((2,1,dir)),9=>apply=Some((2,2,dir)),10=>apply=Some((2,4,dir)),11=>apply=Some((2,5,dir)),12=>apply=Some((2,6,dir)),13=>apply=Some((2,7,dir)),14=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){preview_requested=true;}},15=>apply=Some((3,5,dir)),16=>apply=Some((3,cfg::THEME_ROW,dir)),17=>{if hub_clicked.is_some()||pressed(13)||pad_down(0x1000){apply=Some((3,cfg::FOLDER_ROW,dir));}},18=>apply=Some((3,7,dir)),_=>{}}}
                         HO::Changed
                     }
                     else if let Some((x,y))=hub_clicked{hub.click(x,y,&progress,ps,can_type)}
