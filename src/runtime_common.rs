@@ -163,8 +163,8 @@ pub fn build_ui_keys(
         key(0x28),
         key(0x25),
         key(0x27),
-        key(0x0d),
-        key(0x09),
+        !alt && key(0x0d),
+        !alt && key(0x09),
         ctrl && shift && alt && !win && key(0x77),
         key(0x1b),
         key(0x08),
@@ -184,6 +184,7 @@ pub fn pause_setting_mapping(row: usize) -> Option<(usize, usize)> {
         12 => (2, 6),
         13 => (2, 7),
         15 => (3, 5),
+        18 => (3, 7),
         _ => return None,
     })
 }
@@ -348,6 +349,7 @@ mod tests {
         assert_eq!(pause_setting_mapping(10), Some((2, 4)));
         assert_eq!(pause_setting_mapping(13), Some((2, 7)));
         assert_eq!(pause_setting_mapping(15), Some((3, 5)));
+        assert_eq!(pause_setting_mapping(18), Some((3, 7)));
         assert_eq!(pause_setting_mapping(0), None);
         assert_eq!(pause_setting_mapping(14), None);
         assert_eq!(pause_setting_mapping(16), None);
@@ -366,6 +368,12 @@ mod tests {
 
     #[test]
     fn build_ui_keys_tracks_chords_and_navigation() {
+        let alt_keys = build_ui_keys(false, false, true, false, |vk| vk == 0x0d || vk == 0x09);
+        assert!(!alt_keys[13]);
+        assert!(!alt_keys[14]);
+        let plain_keys = build_ui_keys(false, false, false, false, |vk| vk == 0x0d || vk == 0x09);
+        assert!(plain_keys[13]);
+        assert!(plain_keys[14]);
         let keys = build_ui_keys(true, true, true, false, |vk| vk == 0x54 || vk == 0x77);
         assert!(!keys[0]);
         assert!(keys[3]); // Ctrl+Shift+Alt+T

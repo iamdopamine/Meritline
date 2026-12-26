@@ -740,7 +740,9 @@ impl AppState {
     }
 
     fn apply_pause_setting(&mut self, row: usize, dir: i32) {
-        if let Some((page, mapped_row)) = runtime_common::pause_setting_mapping(row) {
+        if row <= 1 {
+            self.prefs.toggle_overlay_binding(row);
+        } else if let Some((page, mapped_row)) = runtime_common::pause_setting_mapping(row) {
             self.prefs.change_page(page, mapped_row, dir);
         } else if row == 16 {
             self.themes.step(dir);
@@ -919,7 +921,7 @@ impl AppState {
                 let row = self.hub.settings_selected;
                 match row {
                     0..=5 => self.start_remap(row),
-                    7 | 8 => pause_apply = Some((row, 1)),
+                    7 | 8 | 18 => pause_apply = Some((row, 1)),
                     14 => preview_requested = true,
                     17 => apply = Some((3, settings::FOLDER_ROW, 1)),
                     _ => {}
@@ -1229,7 +1231,7 @@ impl AppState {
                 let row = self.hub.settings_selected;
                 match row {
                     0..=5 => self.start_remap(row),
-                    7 | 8 => self.apply_pause_setting(row, 1),
+                    7 | 8 | 18 => self.apply_pause_setting(row, 1),
                     14 => preview_requested = true,
                     17 => apply = Some((3, settings::FOLDER_ROW, 1)),
                     _ => {}
@@ -1390,7 +1392,7 @@ impl AppState {
                                 let before = self.prefs;
                                 match row {
                                     0..=5 => self.start_remap(row),
-                                    7 | 8 => self.apply_pause_setting(row, 1),
+                                    7 | 8 | 18 => self.apply_pause_setting(row, 1),
                                     // Only the arrows change the value; anywhere else the
                                     // click just selects the row (same areas as on Windows).
                                     6 | 10..=13 | 15 | 16 if hx >= 920.0 => {
