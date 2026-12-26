@@ -13,7 +13,7 @@ A native, console-inspired achievement experience for compatible GTA VI PC runti
 
 **54 achievements · 1,000 Gamerscore · 14 languages**
 
-[What's new](#whats-new-in-v181) · [Installation](#installation) · [Features](#features) · [Build from source](#building-from-source) · [Community](#community)
+[What's new](#whats-new-in-v182) · [Installation](#installation) · [Features](#features) · [Build from source](#building-from-source) · [Community](#community)
 
 </div>
 
@@ -30,15 +30,24 @@ Meritline brings real-time achievement tracking, console-inspired notifications,
 
 ## What's New in v1.8.2
 
+### Community Update
+
+**Built for players. Shaped by the community.**
+
+Meritline v1.8.2 brings together six community pull requests, improving performance, customization, reliability and cross-platform support.
+
+[![Latest release](https://img.shields.io/badge/Latest_release-v1.8.2-107C10?style=for-the-badge&logo=github)](https://github.com/iamdopamine/Meritline/releases/tag/v1.8.2)
+
 ### Improvements
 
-- Automated Windows and Linux release builds.
+- Automated Windows and Linux release builds with SHA-256 checksums.
 - Shared runtime logic across both platforms.
-- Improved achievement names and descriptions in English.
+- Improved English achievement names and descriptions.
 - Improved theme rendering performance.
 - Improved Hub settings navigation, scrolling and mouse interaction.
 - Independent navigation sound setting.
 - Optional keyboard and controller overlay shortcuts.
+- Updated in-game community credits with ten recognized contributors.
 
 ### Fixes
 
@@ -47,54 +56,17 @@ Meritline brings real-time achievement tracking, console-inspired notifications,
 - Improved Linux keyboard input and shortcut remapping.
 - Prevent Alt+Tab and Alt+Enter from triggering Hub actions.
 
-### Contributors
+### Update directly from the game
 
-Special thanks to @TN-1, @JGtm and @StrawberryEggRoll for their contributions.
-
-
-## What's New in v1.8.1
-
-### Stability Update
-
-- Fixed an issue where the Achievement Hub could appear behind the game window.
-- Introduced adaptive window Z-order recovery.
-- Improved reliability after Alt+Tab and switching between monitors.
-- Preserved native pause-menu integration without permanent always-on-top behavior.
-- Removed temporary diagnostic logging.
-- Native Linux x86_64 support through PengVIn ABI v1.6.
-- Improved Achievement Hub tabs and unified list styling.
-- Left analog stick navigation and wrapping lists.
-- Complete French localization.
-- Improved automatic game-language detection, including a fix confirmed on Victory-Bogdy.
-- Improved mouse input, Alt+Tab and multi-monitor focus handling on Windows.
-
-### Pause-menu trophy icon — Beta
-
-The new Windows trophy icon implementation is experimental. We are exploring a better, more native approach and hope the current solution resolves compatibility issues across all ports. Universal compatibility is not yet guaranteed. Please report any issues.
+Already using Meritline on Windows? Open the Achievement Hub and check for updates using the built-in updater. Manual downloads are also available from [GitHub Releases](https://github.com/iamdopamine/Meritline/releases/tag/v1.8.2).
 
 ### Contributors
 
-- [@TN-1](https://github.com/TN-1) — Native Linux and PengVIn integration.
-- [@JGtm](https://github.com/JGtm) — French localization, controller navigation and Achievement Hub improvements.
+- [@TN-1](https://github.com/TN-1) — Release automation and shared runtime improvements ([#10](https://github.com/iamdopamine/Meritline/pull/10), [#11](https://github.com/iamdopamine/Meritline/pull/11)).
+- [@JGtm](https://github.com/JGtm) — Progress preservation, input fixes and customization options ([#12](https://github.com/iamdopamine/Meritline/pull/12), [#13](https://github.com/iamdopamine/Meritline/pull/13), [#16](https://github.com/iamdopamine/Meritline/pull/16)).
+- [@StrawberryEggRoll](https://github.com/StrawberryEggRoll) — Rendering performance, localization and Hub improvements ([#14](https://github.com/iamdopamine/Meritline/pull/14)).
 
-Additional Linux and runtime-specific regression testing remains ongoing.
-
-## Previous Release — v1.7.0
-
-### Beyond Signatures
-
-**Built to adapt. Designed to last.**
-
-Version 1.7.0 introduces **MAR 2.0**, an evolution of the Meritline Adaptive Runtime designed to reduce reliance on rigid binary signatures while preserving native integration safeguards.
-
-- Dynamic discovery of native graphics functions and their executable boundaries.
-- Structural validation of graphics function entry contracts and body evidence.
-- Automatic authorization of newly verified graphics function bodies.
-- Restored native trophy artwork on the latest tested Clancy build.
-- Existing compatibility guards and capability diagnostics preserved.
-- No new external dependencies or configuration files.
-
-The final versioned build passed **113 automated tests**, including three new MAR 2.0 tests covering verified function bodies, single-bit mutations, truncation and extension.
+Windows and Linux release builds passed automated validation. The Windows build was tested in VODKA; Linux in-game validation and end-to-end testing of the published update remain pending.
 
 ## Meritline Adaptive Runtime — MAR 2.0
 
@@ -117,7 +89,7 @@ Capability reporting distinguishes initialization from successful availability. 
 
 The next development goal is the **Universal Runtime Engine**, with deeper instruction decoding, semantic analysis and runtime capability discovery. The aim is to progressively reduce dependence on port-specific signatures and profiles without compromising stability.
 
-Universal compatibility is a development goal, not a feature guaranteed by v1.7.0.
+Universal compatibility remains a development goal and is not guaranteed.
 
 ## Features
 
@@ -172,9 +144,9 @@ On Windows, open the Meritline interface directly in the game and check for upda
 
 Adaptive runtime development completed **35/35 regression checks** across five tested runtime builds, including two Clancy versions. Native trophy artwork was subsequently confirmed across all four runtime families using R50.
 
-The final v1.7.0 build passed **113/113 automated tests**. The runtime checks above refer to the development builds, rather than a separate full regression run of the final release binary.
+The v1.8.2 Windows and Linux builds passed automated validation. The Windows build was tested in VODKA; Linux in-game testing remains pending.
 
-Meritline targets compatible Windows x64 runtimes with native plugin loading and Linux x86_64 through PengVIn. The table above documents earlier Windows development builds, not a complete v1.8.0 regression run. These results apply to the tested builds, not every historical or future version. Controller support and native playtime availability may vary with runtime and device configuration.
+Meritline targets compatible Windows x64 runtimes with native plugin loading and Linux x86_64 through PengVIn. The table above documents earlier Windows development builds, not a complete v1.8.2 regression run. These results apply to the tested builds, not every historical or future version. Controller support and native playtime availability may vary with runtime and device configuration.
 
 ## Localization
 
@@ -252,16 +224,19 @@ Keep your game saves and local achievement data when switching compatible runtim
 - [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with Desktop development with C++ and Windows SDK.
 - [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
-### Windows Build
+### Windows Build — Full Build
+
+> A full Windows build requires authorized renderer assets. A public clone alone is not sufficient for this build.
 
 ```powershell
 git clone https://github.com/iamdopamine/Meritline.git
 cd Meritline
 rustup target add x86_64-pc-windows-msvc
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
+git checkout v1.8.2
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -SkipInstall
 ```
 
-The build script prepares native dependencies, validates embedded notification resources, runs automated tests and builds the release DLL. It may download the pinned WebView2 SDK if needed.
+The Windows build requires authorized notification renderer assets, which are not included in the public source tree. Official release builds retrieve these assets through GitHub Actions. The build script prepares native dependencies, validates embedded notification resources, runs automated tests and builds the release DLL. It may download the pinned WebView2 SDK if needed.
 
 ```text
 dist\Achievements.dll
@@ -269,9 +244,48 @@ dist\Achievements.dll
 
 The script reports the SHA-256 hash of the compiled DLL. See [the build guide](docs/BUILD.md) for additional details. Independent builds may differ due to compiler versions, inputs and build environments.
 
+### Windows Community Build — Planned
+
+A public Community Build is planned to allow contributors to compile and test the native Achievement Hub, achievement tracking and default Meritline notifications without access to private renderer assets. Xbox and PlayStation notification renderers would remain exclusive to the Full Build.
+
+This build mode is not implemented in v1.8.2. No public-only Windows build command is available yet. Until then, use the official release DLL or obtain authorized renderer assets for local Windows development. Linux builds are independent of these assets.
+
+The `-SkipInstall` option builds without automatically installing into a local game directory. Removal of all developer-specific paths from the repository has not yet been verified.
+
+### Linux Requirements
+
+- Linux x86_64 with Git, Rust stable (via rustup), and a native C toolchain/linker.
+- A compatible PengVIn runtime to load the compiled plugin.
+
+On Debian or Ubuntu, install the basic build tools with `sudo apt install git build-essential`.
+
 ### Linux Build
 
-See the [build guide](docs/BUILD.md) for PengVIn build instructions.
+```bash
+git clone https://github.com/iamdopamine/Meritline.git
+cd Meritline
+git checkout v1.8.2
+rustup target add x86_64-unknown-linux-gnu
+cargo test --locked --target x86_64-unknown-linux-gnu --lib
+cargo build --locked --release --target x86_64-unknown-linux-gnu --lib
+```
+
+The compiled plugin is available at:
+
+```text
+target/x86_64-unknown-linux-gnu/release/libachievements.so
+```
+
+Verify the exported PengVIn entry point and generate a checksum:
+
+```bash
+nm -D target/x86_64-unknown-linux-gnu/release/libachievements.so | grep pengvin_mod_entry
+sha256sum target/x86_64-unknown-linux-gnu/release/libachievements.so
+```
+
+Copy the compiled plugin into your PengVIn ASI folder as described in the [Linux installation instructions](#linux-pengvin-pengvin_mod_entry-abi-v16). Linux builds do not require the private Windows renderer assets or WebView2. The release build and unit tests have passed GitHub Actions validation; in-game Linux testing remains pending.
+
+See the [build guide](docs/BUILD.md) for additional details.
 
 ## Performance and Privacy
 
@@ -287,7 +301,7 @@ Join our Fluxer community to follow development, share feedback, suggest feature
 
 [![Join our community](https://img.shields.io/badge/Join_our_community-Fluxer-5865F2?style=for-the-badge)](https://fluxer.gg/rHJRWvaw)
 
-Thank you to SardineCat, Stebulous, anth_iv, Zote1181, jiggs, Kuro and everyone contributing feedback, testing and development.
+Thank you to SardineCat, Stebulous, anth_iv, Zote1181, jiggs, Kuro, TN-1, JGtm, StrawberryEggRoll, Jrapha and everyone contributing feedback, testing and development. These ten community members are also recognized in the in-game Hub credits.
 
 ## Support the Project
 
