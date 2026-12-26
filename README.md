@@ -28,6 +28,30 @@ Meritline brings real-time achievement tracking, console-inspired notifications,
 </p>
 <p align="center">Built for players. Shaped by the community.</p>
 
+## What's New in v1.8.2
+
+### Improvements
+
+- Automated Windows and Linux release builds.
+- Shared runtime logic across both platforms.
+- Improved achievement names and descriptions in English.
+- Improved theme rendering performance.
+- Improved Hub settings navigation, scrolling and mouse interaction.
+- Independent navigation sound setting.
+- Optional keyboard and controller overlay shortcuts.
+
+### Fixes
+
+- Preserve unreadable achievement progress files.
+- Prevent Backspace input from leaking back into the game.
+- Improved Linux keyboard input and shortcut remapping.
+- Prevent Alt+Tab and Alt+Enter from triggering Hub actions.
+
+### Contributors
+
+Special thanks to @TN-1, @JGtm and @StrawberryEggRoll for their contributions.
+
+
 ## What's New in v1.8.1
 
 ### Stability Update
