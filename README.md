@@ -13,7 +13,7 @@ A native, console-inspired achievement experience for compatible GTA VI PC runti
 
 **54 achievements · 1,000 Gamerscore · 14 languages**
 
-[What's new](#whats-new-in-v182) · [Installation](#installation) · [Features](#features) · [Build from source](#building-from-source) · [Community](#community)
+[What's new](#whats-new-in-v183) · [Installation](#installation) · [Features](#features) · [Build from source](#building-from-source) · [Community](#community)
 
 </div>
 
@@ -28,9 +28,52 @@ Meritline brings real-time achievement tracking, console-inspired notifications,
 </p>
 <p align="center">Built for players. Shaped by the community.</p>
 
-## v1.8.3 maintenance candidate
+## What's New in v1.8.3
 
-The development branch adds reusable Windows notification-host slots, read-only SDL3 controller support alongside XInput and Sony HID (PR #18), cooperative pause-menu text resolver hooks (PR #19), an experimental verified-input-path extension for LARP split runtimes, a Linux Unicode text path, a public Windows Community Build, and explicit opt-in installation directories. These changes are pending build and in-game verification, including tests with a Steam Controller and Linux localization. The published stable release remains v1.8.2 until the candidate is validated. Thanks to @FluidExtractor for PRs #18 and #19. LMB v0.9.1 native pause insertion, achievement capture and complete input isolation are not yet confirmed.
+### Cross-Platform Update
+
+**Built for players. Shaped by the community.**
+
+[![Latest release](https://img.shields.io/badge/Latest_release-v1.8.3-107C10?style=for-the-badge&logo=github)](https://github.com/iamdopamine/Meritline/releases/tag/v1.8.3)
+
+Meritline v1.8.3 introduces Windows and Linux compatibility improvements, expanded controller support, more reliable pause menu integration and improved notification rendering.
+
+### Windows
+
+- Fixed pause menu trophy rendering with Windows display scaling.
+- Improved trophy positioning in pillarboxed viewports.
+- Improved compatibility with Darner, VODKA and verified LMB runtime paths.
+- Improved keyboard back navigation and Hub input isolation.
+- Added read-only SDL3 controller support on compatible hosts.
+- Improved compatibility with third-party pause menu hooks.
+- Reusable notification renderer host slots.
+- Public Community Build without private renderer assets.
+
+### Linux
+
+- Improved PengVIn controller integration.
+- Improved Sony controller identification with sysfs fallback.
+- Improved Guide button and left stick navigation.
+- Improved Unicode rendering and font support.
+- Improved Hub rendering and caching.
+- Added isolated Xbox and PlayStation notification renderers in the Full Build.
+- Automated Linux Community and Full builds.
+
+### Downloads
+
+| Platform | Plugin |
+|---|---|
+| Windows x64 | [Achievements.dll](https://github.com/iamdopamine/Meritline/releases/download/v1.8.3/Achievements.dll) |
+| Linux x86_64 | [libachievements.so](https://github.com/iamdopamine/Meritline/releases/download/v1.8.3/libachievements.so) |
+
+Official release binaries include SHA-256 checksums.
+
+### Contributors
+
+- [@FluidExtractor](https://github.com/FluidExtractor) - SDL3 controller support and cooperative text resolver hooks ([#18](https://github.com/iamdopamine/Meritline/pull/18), [#19](https://github.com/iamdopamine/Meritline/pull/19)).
+- [@StrawberryEggRoll](https://github.com/StrawberryEggRoll) - Pause menu compatibility and Windows display scaling fixes ([#21](https://github.com/iamdopamine/Meritline/pull/21)).
+
+Windows and Linux release builds passed automated validation. Runtime and controller compatibility may vary. Universal compatibility is not guaranteed.
 
 ## What's New in v1.8.2
 
@@ -40,7 +83,7 @@ The development branch adds reusable Windows notification-host slots, read-only 
 
 Meritline v1.8.2 brings together six community pull requests, improving performance, customization, reliability and cross-platform support.
 
-[![Latest release](https://img.shields.io/badge/Latest_release-v1.8.2-107C10?style=for-the-badge&logo=github)](https://github.com/iamdopamine/Meritline/releases/tag/v1.8.2)
+[![Previous release](https://img.shields.io/badge/Previous_release-v1.8.2-107C10?style=for-the-badge&logo=github)](https://github.com/iamdopamine/Meritline/releases/tag/v1.8.2)
 
 ### Improvements
 
@@ -62,7 +105,7 @@ Meritline v1.8.2 brings together six community pull requests, improving performa
 
 ### Update directly from the game
 
-Already using Meritline on Windows? Open the Achievement Hub and check for updates using the built-in updater. Manual downloads are also available from [GitHub Releases](https://github.com/iamdopamine/Meritline/releases/tag/v1.8.2).
+Already using Meritline on Windows? Open the Achievement Hub and check for updates using the built-in updater. Manual downloads are also available from [GitHub Releases](https://github.com/iamdopamine/Meritline/releases/latest).
 
 ### Contributors
 
@@ -289,7 +332,7 @@ nm -D target/x86_64-unknown-linux-gnu/release/libachievements.so | grep pengvin_
 sha256sum target/x86_64-unknown-linux-gnu/release/libachievements.so
 ```
 
-Copy the compiled plugin into your PengVIn ASI folder as described in the [Linux installation instructions](#linux-pengvin-pengvin_mod_entry-abi-v16). Linux builds do not require the private Windows renderer assets or WebView2. The release build and unit tests have passed GitHub Actions validation; in-game Linux testing remains pending.
+Copy the compiled plugin into your PengVIn ASI folder as described in the [Linux installation instructions](#linux-pengvin-pengvin_mod_entry-abi-v16). The public Linux Community Build does not require private renderer assets. The official Linux Full Build includes authorized console notification renderers through the isolated WebKit host. Neither Linux build requires WebView2. The release build and unit tests have passed GitHub Actions validation; in-game Linux testing remains pending.
 
 See the [build guide](docs/BUILD.md) for additional details.
 
