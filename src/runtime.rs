@@ -318,8 +318,95 @@ fn chime(volume: f32) -> Vec<u8> {
 // XInputGetState and exposes the otherwise hidden Guide bit (0x0400).
 // The extended entry point is undocumented; fall back to the public API.
 const PAD_GUIDE: u16 = 0x0400;
+static NATIVE_GUIDE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 type GetPadState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
 struct Pad { get: Option<GetPadState>, guide_available: bool }
+
+/// TEST04F: optional native Windows Guide reader.
+/// Does not replace or modify the host's XInput implementation.
+fn native_guide() -> bool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
+
+    static API: OnceLock<Option<GetPadState>> = OnceLock::new();
+
+
+    let api = API.get_or_init(|| unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemDirectoryW(
+                buffer: *mut u16,
+                size: u32
+            ) -> u32;
+        }
+
+        let mut path = [0u16; 1024];
+
+        let len = GetSystemDirectoryW(
+            path.as_mut_ptr(),
+            path.len() as u32
+        ) as usize;
+
+        if len == 0 || len >= path.len() {
+            log("TEST04F: system directory unavailable");
+            return None;
+        }
+
+        let mut full = path[..len].to_vec();
+        full.extend("\\xinput1_4.dll".encode_utf16());
+        full.push(0);
+
+        let module = LoadLibraryW(full.as_ptr());
+
+        if module.is_null() {
+            log("TEST04F: native XInput unavailable");
+            return None;
+        }
+
+        let proc = GetProcAddress(
+            module,
+            100usize as *const u8
+        );
+
+        if proc.is_null() {
+            log("TEST04F: native Guide API unavailable");
+            return None;
+        }
+
+        log("TEST04F: native XInput Guide reader initialized");
+
+        Some(std::mem::transmute::<
+            *mut c_void,
+            GetPadState
+        >(proc))
+    });
+
+    let Some(get) = api else {
+        return false;
+    };
+
+    let mut pressed = false;
+
+    for slot in 0..4 {
+        let mut state = XINPUT_STATE::default();
+
+        if unsafe { get(slot, &mut state) } == 0 {
+            pressed |= state.buttons & PAD_GUIDE != 0;
+        }
+    }
+
+    let previous = NATIVE_GUIDE_HELD.swap(pressed, Ordering::Relaxed);
+
+    if pressed && !previous {
+        log("TEST04F: native Guide DOWN");
+    }
+
+    if !pressed && previous {
+        log("TEST04F: native Guide UP");
+    }
+
+    pressed
+}
 
 impl Pad {
     fn new() -> Pad {
@@ -338,31 +425,51 @@ impl Pad {
             Pad { get: (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, GetPadState>(f)), guide_available }
         }
     }
-    fn connected(&self)->bool {self.get.is_some_and(|get| (0..4).any(|i|unsafe{get(i,&mut XINPUT_STATE::default())}==0))}
-    /// The left stick pushed the furthest among the controllers, in -1..1, up and right positive.
-    fn left_stick(&self) -> (f32,f32) {
-        let mut best = crate::sony_input::stick().unwrap_or((0.0,0.0));
-        let Some(get) = self.get else { return best; };
-        for i in 0..4 {
-            let mut state = XINPUT_STATE::default();
-            if unsafe { get(i, &mut state) } == 0 {
-                let (x,y) = (state.lx as f32/32767.0, state.ly as f32/32767.0);
-                if x.abs().max(y.abs()) > best.0.abs().max(best.1.abs()) { best = (x,y); }
-            }
-        }
-        best
-    }
-    fn buttons(&self) -> [u16;5] {
-        let mut all = [0;5];
-        all[4] = crate::sony_input::latest().unwrap_or(0);
+    /// The state of each XInput slot that has a controller.
+    fn slots(&self) -> [Option<XINPUT_STATE>;4] {
+        let mut all = [None;4];
         let Some(get) = self.get else { return all; };
-        for i in 0..4 {
+        for (i, slot) in all.iter_mut().enumerate() {
             let mut state = XINPUT_STATE::default();
-            if unsafe { get(i, &mut state) } == 0 {
-                all[i as usize] = if self.guide_available { state.buttons } else { state.buttons & !PAD_GUIDE };
-            }
+            if unsafe { get(i as u32, &mut state) } == 0 { *slot = Some(state); }
         }
         all
+    }
+    /// Controllers that only the host's SDL3 can see, such as a Steam Controller.
+    fn sdl(slots: &[Option<XINPUT_STATE>;4]) -> Option<crate::sdl_input::State> {
+        crate::sdl_input::read(slots.map(|s| s.is_some()), crate::sony_input::latest().is_some())
+    }
+    /// Whether any controller other than a Sony HID one is there.
+    fn connected(&self)->bool {let slots=self.slots();slots.iter().any(|s|s.is_some())||Self::sdl(&slots).is_some()}
+    fn has_guide(&self)->bool {self.guide_available||Self::sdl(&self.slots()).is_some()||crate::sdl_input::steam_guide_available()}
+    /// The left stick pushed the furthest among the controllers, in -1..1, up and right positive.
+    fn left_stick(&self) -> (f32,f32) {
+        let slots = self.slots();
+        let xinput = slots.iter().flatten().map(|s| (s.lx as f32/32767.0, s.ly as f32/32767.0));
+        crate::sony_input::stick().into_iter().chain(xinput).chain(Self::sdl(&slots).map(|s| s.stick))
+            .fold((0.0,0.0), |best: (f32,f32), (x,y)| if x.abs().max(y.abs()) > best.0.abs().max(best.1.abs()) { (x,y) } else { best })
+    }
+    /// The four XInput slots, the Sony HID controller, then the SDL3 ones.
+    fn buttons(&self) -> [u16;6] {
+        let mut all = [0;6];
+        let slots = self.slots();
+        for (out, state) in all.iter_mut().zip(&slots) {
+            *out = state.map_or(0, |s| if self.guide_available { s.buttons } else { s.buttons & !PAD_GUIDE });
+        }
+        all[4] = crate::sony_input::latest().unwrap_or(0);
+        all[5] = Self::sdl(&slots).map_or(0, |s| s.buttons);
+        // Keep the shared held-state edge (one toggle even if both readers see Guide).
+        // SDL's optional Valve-only observation never changes navigation or other buttons.
+        if native_guide() || crate::sdl_input::steam_guide() {
+            all[5] |= PAD_GUIDE;
+        }
+        all
+    }
+    /// Whether each analog trigger is held, or None without a controller that has them.
+    fn triggers(&self) -> Option<[bool;2]> {
+        let slots = self.slots();
+        slots.iter().flatten().map(|s| [s.lt >= 40, s.rt >= 40]).chain(Self::sdl(&slots).map(|s| s.triggers))
+            .reduce(|a, b| [a[0] || b[0], a[1] || b[1]])
     }
 }
 
@@ -411,6 +518,11 @@ mod placement_tests {
 fn ui(rx: Receiver<(u32, u32)>) {
     log(concat!("MERITLINE ",env!("CARGO_PKG_VERSION")," ADAPTIVE CAPTURE: startup (no in-process WebView2)"));
     log("toast preview hotkey: Ctrl+Shift+Alt+T (visual/audio only; panel may be open)");
+    // The game's process isn't DPI aware. With display scaling, the coordinates Windows gives it
+    // are smaller than the screen's pixels, while the trophy's desktop copy uses real pixels, so
+    // it read a different part of the menu. This thread and its windows use real pixels.
+    let dpi = unsafe { crate::win::SetThreadDpiAwarenessContext(-4isize as HANDLE) }; // per monitor v2
+    log(&format!("overlay coordinates: real pixels={}", !dpi.is_null()));
     let class = wide("VictoryAchievements");
     let wc = WNDCLASSW { style: 0, wndproc, cls_extra: 0, wnd_extra: 0, instance: unsafe { GetModuleHandleW(std::ptr::null()) },
         icon: std::ptr::null_mut(), cursor: std::ptr::null_mut(), background: std::ptr::null_mut(),
@@ -446,7 +558,12 @@ fn ui(rx: Receiver<(u32, u32)>) {
     // Freeze the variant once (including Random) while the isolated renderer warms up.
     let mut pending_console: Option<(usize,bool,String,Instant)> = None;
     let mut web_service: Option<isolated_toast::Service> = None;
-    let mut web_disabled=std::env::var("MERITLINE_NATIVE_ONLY").ok().as_deref()==Some("1");
+    let mut web_disabled=cfg!(feature="community-build")||std::env::var("MERITLINE_NATIVE_ONLY").ok().as_deref()==Some("1");
+    // A failed host must not permanently disable console visuals after one
+    // transient error. Retry at most twice, with a cooldown, without replaying
+    // failed achievements or switching to a different visual style.
+    let mut web_failures=0u8;
+    let mut web_retry=Instant::now();
     let boot_guard=Instant::now()+Duration::from_secs(12);
     let mut focus_since: Option<Instant>=None;
     let mut console_audio: Vec<u16> = Vec::new(); // kept alive until playback is stopped
@@ -499,7 +616,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let mut sony_press=Instant::now()-Duration::from_secs(2);
     let mut last_home=Instant::now()-Duration::from_secs(2);
     let mut home_held=false;
-    let mut prev_pad = [0u16;5];
+    let mut prev_pad = [0u16;6];
     let mut stick_nav = stick_nav::StickNav::new();
     let mut last_locale = Instant::now() - Duration::from_secs(5);
     let mut lang01_last = crate::locale::active();
@@ -586,22 +703,49 @@ fn ui(rx: Receiver<(u32, u32)>) {
         if !focused||rect.is_none()||list_open{pause_lifecycle::discard_hub_request();}
         input_lock::native_context(game,!game.is_null()&&!list_open&&release_deadline.is_none(),list_open&&native_pause_origin);
         if focused && rect.is_some(){if focus_since.is_none(){focus_since=Some(Instant::now());}}else{focus_since=None;}
-        if web_service.as_ref().map(|s| !s.alive()).unwrap_or(false) {
-            log("FIX13 host stopped; console visuals unavailable until next game launch");
-            web_service=None;web_disabled=true;
+        if web_clip.is_none()&&web_service.as_ref().is_some_and(|s|!s.alive()) {
+            web_service=None;
+            web_failures+=1;web_disabled=web_failures>=3;
+            web_retry=Instant::now()+Duration::from_secs(5);
+            log(&format!("TEST04B ToastHost stopped; failures={web_failures}/3 disabled={web_disabled}"));
         }
-        if !web_disabled && web_service.is_none() && Instant::now()>=boot_guard && focus_since.map(|t|t.elapsed()>=Duration::from_secs(3)).unwrap_or(false) {
+        if !web_disabled && web_service.is_none() && Instant::now()>=boot_guard && Instant::now()>=web_retry && focus_since.map(|t|t.elapsed()>=Duration::from_secs(3)).unwrap_or(false) {
             web_service=isolated_toast::Service::warm(game as usize);
-            if web_service.is_none(){web_disabled=true;}
+            if web_service.is_none(){
+                web_failures+=1;web_disabled=web_failures>=3;
+                web_retry=Instant::now()+Duration::from_secs(5);
+                log(&format!("TEST04B ToastHost spawn failed; failures={web_failures}/3 disabled={web_disabled}"));
+            }
         }
         let rect_key = rect.map(|r| (r.left,r.top,r.right,r.bottom));
         if rect_key != last_list_rect { list_dirty = true; last_list_rect = rect_key; }
 
         // Native UI input, independently edge-triggered for each controller/key chord.
-        let key = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
+        let key = |vk: i32| {
+            if matches!(vk,0x1b|0x08) {
+                input_lock::hub_back_key(vk)
+            } else {
+                (unsafe {GetAsyncKeyState(vk)} as u16 & 0x8000)!=0
+            }
+        };
         let ctrl=key(0x11); let shift=key(0x10); let alt=key(0x12); let win=key(0x5b)||key(0x5c);
         let keys = runtime_common::build_ui_keys(ctrl, shift, alt, win, key);
         let pressed = |i: usize| focused && keys[i] && !prev_keys[i];
+
+        if list_open && keys[16] != prev_keys[16] {
+            log(&format!(
+                "TEST09C ESC {} focused={} hub={} native={} suspended={} resume_wait={} motion={} gate={} edge={}",
+                if keys[16] {"DOWN"} else {"UP"},
+                focused,
+                hub_open,
+                native_pause_origin,
+                native_suspended,
+                native_resume_wait,
+                hub_motion.is_some(),
+                input_lock::installed(),
+                pressed(16)
+            ));
+        }
         let b = pad.buttons();
         let native_quiet=native_suspended||native_resume_wait;
         nav_sound.set_active(list_open&&native_pause_origin&&focused&&rect.is_some()&&!native_quiet&&prefs.sound&&prefs.nav_sound&&prefs.volume>0);
@@ -610,10 +754,10 @@ fn ui(rx: Receiver<(u32, u32)>) {
             native_resume_wait=false;
         }
         let sony=crate::sony_input::latest().is_some();
-        let guide_available = pad.guide_available || sony;
+        let guide_available = sony || pad.has_guide();
         // Physical Sony wins if a mapped XInput controller reports the same press.
         let sony_edge=sony && b[4]&!prev_pad[4]!=0;
-        let xbox_edge=(0..4).any(|i|b[i]&!prev_pad[i]!=0);
+        let xbox_edge=[0,1,2,3,5].iter().any(|&i|b[i]&!prev_pad[i]!=0);
         let old_device=crate::settings::device();
         let mut device=old_device;
         if focused && sony_edge {device=2;sony_press=Instant::now();} else if focused && xbox_edge && (!sony||sony_press.elapsed()>Duration::from_millis(300)) {device=1;}
@@ -638,7 +782,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
         let home_edge=focused && any_home && !home_held && last_home.elapsed()>=Duration::from_millis(350);
         home_held=any_home;
         let controller_pressed=if pad_binding==PAD_GUIDE{home_edge}else{pad_down(pad_binding)};
-        if controller_pressed && pad_binding==PAD_GUIDE {last_home=Instant::now();log(if b[4]&PAD_GUIDE!=0{"FIX13 controller: PS/Guide edge (Sony HID)"}else{"FIX13 controller: PS/Guide edge (XInput/virtual pad)"});}
+        if controller_pressed && pad_binding==PAD_GUIDE {last_home=Instant::now();log(if b[4]&PAD_GUIDE!=0{"FIX13 controller: PS/Guide edge (Sony HID)"}else if NATIVE_GUIDE_HELD.load(std::sync::atomic::Ordering::Relaxed){"controller: Guide edge (Windows native XInput)"}else if b[5]&PAD_GUIDE!=0{"controller: Guide edge (SDL3)"}else{"FIX13 controller: PS/Guide edge (XInput/virtual pad)"});}
         let mods=(if ctrl{cfg::CTRL}else{0})|(if shift{cfg::SHIFT}else{0})|(if alt{cfg::ALT}else{0});
         let shortcut_held=cfg::shortcut_held(prefs.shortcut,mods,win,key);
         let keyboard_pressed=focused&&shortcut_held&&!prev_shortcut;
@@ -772,17 +916,22 @@ fn ui(rx: Receiver<(u32, u32)>) {
             let before_achievement=hub.pause_selected_achievement(&progress,ps);
             hub.keyboard_style(&prefs);
             // HUB12: analog triggers are separate from digital XInput button masks.
-            let hub_triggers=if hub.editing&&focused {
-                pad.get.and_then(|get|{
-                    let mut sampled=false;let mut held=[false;2];
-                    for i in 0..4u32{let mut state=XINPUT_STATE::default();if unsafe{get(i,&mut state)}==0{sampled=true;held[0]|=state.lt>=40;held[1]|=state.rt>=40;}}
-                    if sampled{Some(held)}else{None}
-                })
-            }else{None};
+            let hub_triggers=if hub.editing&&focused {pad.triggers()}else{None};
             if hub.trigger_sample(hub_triggers){list_dirty=true;}
             let can_type=input_lock::installed();
             let search_edge=hub.search_edge(focused&&key(0x72));
-            let back=pad_down(0x2000)||(pressed(16)&&can_type)||(!hub.editing&&pressed(17));
+            let escape_back=pressed(16);
+            let controller_back=pad_down(0x2000);
+            let backspace_back=!hub.editing&&pressed(17);
+            let back=controller_back||escape_back||backspace_back;
+
+            if back {
+                log(&format!(
+                    "TEST09B HUB BACK escape={} controller={} backspace={} gate={} native={} editing={}",
+                    escape_back,controller_back,backspace_back,
+                    can_type,native_pause_origin,hub.editing
+                ));
+            }
             let result=if native_pause_origin{
                     // The pause-only hub has five tabs and a list/detail
                     // cursor. Its controls never open the sidebar's keyboard.
@@ -1107,7 +1256,10 @@ fn ui(rx: Receiver<(u32, u32)>) {
             }
             Some(isolated_toast::Event::Failed)=>{
                 log("FIX13 original HTML failed; notification skipped, progress preserved; no visual fallback");
-                web_clip=None;web_service=None;web_disabled=true;
+                web_clip=None;web_service=None;
+                web_failures+=1;web_disabled=web_failures>=3;
+                web_retry=Instant::now()+Duration::from_secs(5);
+                log(&format!("TEST04B ToastHost playback failed; failures={web_failures}/3 disabled={web_disabled}"));
                 unsafe{PlaySoundW(std::ptr::null(),std::ptr::null_mut(),0);}
             }
             Some(isolated_toast::Event::Done)|Some(isolated_toast::Event::Cancelled)=>{

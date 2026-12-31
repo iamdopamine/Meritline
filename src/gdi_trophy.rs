@@ -61,7 +61,7 @@ impl Trophy {
             let r=rect.unwrap();
             let w=r.right-r.left;let h=r.bottom-r.top;
             let same_geometry=if w>=100&&h>=100 {
-                let (cx,cy)=self.center.unwrap_or((64.0/1078.0*h as f32/w as f32,609.0/1078.0));
+                let (cx,cy)=self.center.unwrap_or(((((w as f32-h as f32*16.0/9.0).max(0.0)*0.5)+64.0/1078.0*h as f32)/w as f32,609.0/1078.0));
                 let size=((h as f32*0.038).round() as i32).clamp(20,100);
                 let x=r.left+(cx*w as f32).round() as i32-size/2;
                 let y=r.top+(cy*h as f32).round() as i32-size/2;
@@ -106,7 +106,7 @@ impl Trophy {
                 log("GDI PAT9 calibrated");
             }
         }
-        let (cx,cy)=self.center.unwrap_or((64.0/1078.0*h as f32/w as f32,609.0/1078.0));
+        let (cx,cy)=self.center.unwrap_or(((((w as f32-h as f32*16.0/9.0).max(0.0)*0.5)+64.0/1078.0*h as f32)/w as f32,609.0/1078.0));
         let size=((h as f32*0.038).round() as i32).clamp(20,100);
         let x=r.left+(cx*w as f32).round() as i32-size/2;
         let y=r.top+(cy*h as f32).round() as i32-size/2;

@@ -304,6 +304,21 @@ unsafe extern "C" fn sdl_mouse(x:*mut f32,y:*mut f32)->u32{
     let flags=f(x,y);
     if desktop_confirm(true,flags&1!=0,"R45L-sdl-mouse") || active(){flags&!1}else{flags}
 }
+// SDL3 gamepad events are independent of the polling API. Deliver neutral
+// values and releases to the host while our Hub owns controller input.
+// Timestamp, instance ID and unrelated events are preserved.
+fn neutral_gamepad_event(event:&mut [u8])->bool{
+    if event.len()<28{return false;}
+    let ty=u32::from_ne_bytes(event[..4].try_into().unwrap());
+    match ty {
+        0x650=>{event[24..26].fill(0);true}, // SDL_EVENT_GAMEPAD_AXIS_MOTION
+        0x651=>{ // SDL_EVENT_GAMEPAD_BUTTON_DOWN -> BUTTON_UP
+            event[..4].copy_from_slice(&0x652u32.to_ne_bytes());
+            event[21]=0;true
+        },
+        _=>false,
+    }
+}
 unsafe extern "C" fn sdl_event(event:*mut c_void)->bool{
     let f:unsafe extern "C" fn(*mut c_void)->bool=std::mem::transmute(SDL_EVENT.load(Ordering::Acquire));
     // SDL3 event ABI: type at 0, mouse button at 24, keyboard scancode at 24.
@@ -313,6 +328,15 @@ unsafe extern "C" fn sdl_event(event:*mut c_void)->bool{
         if event.is_null(){return true;}
         let p=event.cast::<u8>();
         let ty=std::ptr::read_unaligned(p.cast::<u32>());
+        if controller_gate()&&matches!(ty,0x650|0x651){
+            // SDL_Event provides at least the 28-byte gamepad event ABI.
+            if neutral_gamepad_event(std::slice::from_raw_parts_mut(p,28)){
+                static REPORTED:AtomicBool=AtomicBool::new(false);
+                if !REPORTED.swap(true,Ordering::Relaxed){log("TEST04B SDL3 event gate active");}
+                COUNT_PAD.fetch_add(1,Ordering::Relaxed);
+                return true;
+            }
+        }
         let mouse=matches!(ty,0x401|0x402)&&*p.add(24)==1;
         let enter=matches!(ty,0x300|0x301)&&matches!(std::ptr::read_unaligned(p.add(24).cast::<u32>()),40|88);
         if !mouse&&!enter{return true;}
@@ -321,6 +345,16 @@ unsafe extern "C" fn sdl_event(event:*mut c_void)->bool{
     }
     false
 }
+pub(super) fn hub_back_key(vk:i32)->bool {
+    let addr=ORIG_KEY.load(Ordering::Acquire);
+    if addr==0 {
+        return unsafe {GetAsyncKeyState(vk)}<0;
+    }
+    let f:unsafe extern "system" fn(i32)->i16=
+        unsafe {std::mem::transmute(addr)};
+    (unsafe {f(vk)}) < 0
+}
+
 unsafe extern "system" fn key(vk:i32)->i16 {
     let f:unsafe extern "system" fn(i32)->i16=std::mem::transmute(ORIG_KEY.load(Ordering::Acquire));
     if active()&&!escape_allowed(vk as u32){COUNT_KEY.fetch_add(1,Ordering::Relaxed);return 0;}
@@ -491,6 +525,31 @@ impl Pe {
         }
         Some(p)
     }
+    // Narrow Darner fallback: validate PE32+ section metadata without
+    // trusting a missing/malformed import directory. Never use this for IAT
+    // imports or capture. Require exactly one bounded writable .data section.
+    fn data_only(base:usize,size:usize)->Option<(usize,usize)>{
+        let p=Self{base,size,imports:0,import_size:0,data:None};
+        if p.u16(0)?!=0x5a4d{return None;}
+        let pe=p.u32(0x3c)? as usize;
+        if !(64..=0x10000).contains(&pe)||p.u32(pe)?!=0x4550||p.u16(pe+4)?!=0x8664{return None;}
+        let sections=p.u16(pe+6)? as usize;let opt_size=p.u16(pe+20)? as usize;let opt=pe+24;
+        if sections==0||sections>96||opt_size<112||p.u16(opt)?!=0x20b||p.u32(opt+56)? as usize!=size{return None;}
+        let header_end=opt.checked_add(opt_size)?.checked_add(sections.checked_mul(40)?)?;
+        let headers=p.u32(opt+60)? as usize;
+        if header_end>headers||headers>size{return None;}
+        let mut data=None;
+        for i in 0..sections{
+            let r=opt+opt_size+i*40;
+            if &p.bytes::<8>(r)?!=b".data\0\0\0"{continue;}
+            if data.is_some(){return None;}
+            let len=p.u32(r+8)? as usize;let start=p.u32(r+12)? as usize;let flags=p.u32(r+36)?;
+            if len==0||len>128*1024*1024||start<headers||start%8!=0||
+                start.checked_add(len)?>size||flags&0x80000000==0||flags&0x20000000!=0{return None;}
+            data=Some((base.checked_add(start)?,base.checked_add(start+len)?));
+        }
+        data
+    }
     fn import_slots(&self)->Option<Vec<(String,String,usize)>>{
         self.import_slots_for(|dll|matches!(dll,"user32.dll"|"kernel32.dll"|"xinput1_4.dll"|"sdl3.dll"))
     }
@@ -518,18 +577,8 @@ impl Pe {
         None
     }
 }
-pub unsafe fn install(){
-    let main=GetModuleHandleW(std::ptr::null()) as usize;
-    let Some(host)=images().into_iter().find(|i|i.base==main) else{log("input lock: main image unavailable; no changes");return;};
-    log(&format!("input lock: host name={} image_size=0x{:x}",host.name,host.size));
-    if !host.name.ends_with(".exe"){
-        log("input lock: invalid host executable; no changes");
-        return;
-    }
-    log(&format!("input lock: ADAPTIVE PILOT01 host={}; verifying input paths",host.name));
-    let Some(pe)=Pe::open(main,host.size) else{log("input lock: invalid PE64 layout; no changes");return;};
-    let Some(slots)=pe.import_slots() else{log("input lock: invalid import table; no changes");return;};
-    let spec:[(&str,&str,usize,&AtomicUsize);12]=[
+fn input_specs()->[(&'static str,&'static str,usize,&'static AtomicUsize);12]{
+    [
         ("kernel32.dll","ReadFile",hid_gate::read as *const () as usize,&hid_gate::READ),
         ("kernel32.dll","GetOverlappedResult",hid_gate::result as *const () as usize,&hid_gate::RESULT),
         ("kernel32.dll","GetOverlappedResultEx",hid_gate::result_ex as *const () as usize,&hid_gate::RESULT_EX),
@@ -542,7 +591,193 @@ pub unsafe fn install(){
         ("sdl3.dll","SDL_PollEvent",sdl_event as *const () as usize,&SDL_EVENT),
         ("sdl3.dll","SDL_GetGamepadButton",sdl_button as *const () as usize,&SDL_BUTTON),
         ("sdl3.dll","SDL_GetGamepadAxis",sdl_axis as *const () as usize,&SDL_AXIS),
-    ];
+    ]
+}
+
+// PAD183: LARP can move its input implementation out of the launcher into a
+// separate runtime DLL. Only inspect the named runtime of the LARP host, with
+// two executable export witnesses. No guest offsets, global API detours, or
+// arbitrary third-party modules are authorized by this path.
+const LARP_HOSTS:&[&str]=&["larp.exe","larp-znver5.exe"];
+const LARP_RUNTIMES:&[&str]=&["larp_runtime.dll","larp_runtime_znver5.dll"];
+#[link(name="kernel32")]
+extern "system" {
+    fn GetModuleHandleExW(flags:u32,address:*const u16,module:*mut HANDLE)->i32;
+    fn FreeLibrary(module:HANDLE)->i32;
+}
+struct RuntimeRef(HANDLE);
+impl Drop for RuntimeRef {
+    fn drop(&mut self){unsafe{let _=FreeLibrary(self.0);}}
+}
+unsafe fn reference_image(base:usize,flags:u32)->Option<HANDLE>{
+    let mut module=std::ptr::null_mut();
+    if GetModuleHandleExW(flags|4,base as *const u16,&mut module)==0{return None;}
+    if module as usize!=base {
+        if flags&1==0 {let _=FreeLibrary(module);}
+        return None;
+    }
+    Some(module)
+}
+unsafe fn runtime_export_witness(base:usize,size:usize)->bool{
+    [b"nvi_runtime_init_v1\0".as_slice(),b"nvi_register_ped_hook_v1\0".as_slice()].iter().all(|name|{
+        let addr=GetProcAddress(base as HANDLE,name.as_ptr()) as usize;
+        addr>=base && addr-base<size && super::executable(addr)
+    })
+}
+// Keep the ORIGINAL pointers shared with the executable only when the exact
+// export agrees. Do not replace another mod's IAT hook.
+unsafe fn runtime_imports(pe:&Pe,slots:&[(String,String,usize)],name:&str)->usize{
+    let mut count=0;
+    let spec=input_specs();
+    // Completion first: never add an asynchronous HID ReadFile path alone.
+    let order=[1usize,2,0,3,4,5,6,8,9,10,11];
+    let required=slots.iter().filter(|(dll,name,_)|dll=="kernel32.dll"&&matches!(name.as_str(),"GetOverlappedResult"|"GetOverlappedResultEx")).count();
+    let mut completed=0usize;
+    for i in order {
+        let (dll,symbol,hook,store)=spec[i];
+        if i==0 && (required==0||completed!=required) {log("PAD183 runtime ReadFile skipped: completion paths not fully verified");continue;}
+        let module=GetModuleHandleW(wide(dll).as_ptr());
+        if module.is_null(){continue;}
+        let mut c=symbol.as_bytes().to_vec();c.push(0);
+        let expected=GetProcAddress(module,c.as_ptr()) as usize;
+        if expected==0 || !super::executable(expected){continue;}
+        let previous=store.load(Ordering::Acquire);
+        if previous!=0 && previous!=expected {
+            log(&format!("PAD183 runtime={} skip {symbol}: original differs",name));continue;
+        }
+        for (_,_,slot) in slots.iter().filter(|(d,n,_)|d==dll&&n==symbol) {
+            let Some(current)=read_slot(*slot) else{continue;};
+            if current!=expected {
+                log(&format!("PAD183 runtime={} skip {symbol}: import is not the resolved export",name));continue;
+            }
+            // Ensure the candidate is still within the pinned, parsed image.
+            if slot.checked_sub(pe.base).and_then(|rva|rva.checked_add(8)).map_or(true,|end|end>pe.size){continue;}
+            if store.compare_exchange(0,expected,Ordering::AcqRel,Ordering::Acquire).is_err()
+                && store.load(Ordering::Acquire)!=expected {continue;}
+            if patch_if(*slot,expected,hook){
+                hid_gate::mark(symbol);
+                if i==1||i==2{completed+=1;}
+                if symbol!="GetOverlappedResult"&&symbol!="GetOverlappedResultEx"{GATE_READY.store(true,Ordering::Release);}
+                if i==10{SDL_BUTTON_HOOKED.store(true,Ordering::Release);}
+                if i==11{SDL_AXIS_HOOKED.store(true,Ordering::Release);}
+                count+=1;
+                log(&format!("PAD183 runtime={} verified {dll}!{symbol}",name));
+            }
+        }
+    }
+    count
+}
+fn poll_runtime_imports(){
+    if cfg!(feature="diagnostic-no-input-lock") || active(){return;}
+
+    static POLL:OnceLock<Mutex<(Option<Instant>,bool,Instant,Vec<usize>)>>=OnceLock::new();
+
+    let Ok(mut state)=POLL.get_or_init(||Mutex::new(
+        (None,false,Instant::now(),Vec::new())
+    )).lock() else{return;};
+
+    if state.1 || state.0.is_some_and(
+        |last|last.elapsed()<Duration::from_secs(3)
+    ){return;}
+
+    state.0=Some(Instant::now());
+
+    if state.2.elapsed()>Duration::from_secs(120){
+        log("TEST04A runtime scan complete");
+        state.1=true;
+        return;
+    }
+
+    unsafe{
+        let main=GetModuleHandleW(std::ptr::null()) as usize;
+        let mods=images();
+
+        let Some(host)=mods.iter().find(
+            |m|m.base==main
+        ) else{return;};
+
+        if !LARP_HOSTS.contains(&host.name.as_str()){
+            state.1=true;
+            return;
+        }
+
+        for m in mods.iter().filter(
+            |m|LARP_RUNTIMES.contains(&m.name.as_str())
+        ){
+            if state.3.contains(&m.base){continue;}
+
+            let Some(module)=reference_image(m.base,0)
+                else{continue;};
+
+            let _reference=RuntimeRef(module);
+
+            if !runtime_export_witness(m.base,m.size){
+                continue;
+            }
+
+            let Some(pe)=Pe::open(m.base,m.size)
+                else{continue;};
+
+            let Some(slots)=pe.import_slots()
+                else{continue;};
+
+            let own=key as *const () as usize;
+            let mut own_handle=std::ptr::null_mut();
+
+            if GetModuleHandleExW(
+                5,own as *const u16,&mut own_handle
+            )==0 || reference_image(m.base,1).is_none(){
+                log("TEST04A runtime DLL pin failed");
+                continue;
+            }
+
+            log(&format!(
+                "TEST04A runtime={} size={:#x} named imports={}",
+                m.name,m.size,slots.len()
+            ));
+
+            let count=runtime_imports(&pe,&slots,&m.name);
+
+            state.3.push(m.base);
+
+            log(&format!(
+                "TEST04A runtime={} hooks={count} gate_installed={}",
+                m.name,installed()
+            ));
+        }
+    }
+}
+
+fn darner_data_fallback(base:usize,size:usize,name:&str,reason:&str){
+    if !name.eq_ignore_ascii_case("darner.exe"){return;}
+    if let Some((start,end))=Pe::data_only(base,size){
+        DATA_START.store(start,Ordering::Release);
+        DATA_END.store(end,Ordering::Release);
+        HOST.store(base,Ordering::Release);
+        log(&format!("TEST04B Darner {reason}; verified .data bounds; SDL pair pending, no IAT hooks"));
+    }else{
+        log(&format!("TEST04B Darner {reason}; section verification failed; no extra hooks"));
+    }
+}
+pub unsafe fn install(){
+    let main=GetModuleHandleW(std::ptr::null()) as usize;
+    let Some(host)=images().into_iter().find(|i|i.base==main) else{log("input lock: main image unavailable; no changes");return;};
+    log(&format!("input lock: host name={} image_size=0x{:x}",host.name,host.size));
+    if !host.name.ends_with(".exe"){
+        log("input lock: invalid host executable; no changes");
+        return;
+    }
+    log(&format!("input lock: ADAPTIVE PILOT01 host={}; verifying input paths",host.name));
+    let Some(pe)=Pe::open(main,host.size) else{
+        log("input lock: invalid PE64 import layout; no IAT changes");
+        darner_data_fallback(main,host.size,&host.name,"PE import layout rejected");return;
+    };
+    let Some(slots)=pe.import_slots() else{
+        log("input lock: invalid import table; no IAT changes");
+        darner_data_fallback(main,host.size,&host.name,"import table rejected");return;
+    };
+    log(&format!("PAD183 main image={} named imports={}",host.name,slots.len()));
+    let spec=input_specs();
     let mut count=0;
     for (dll,name,hook,store) in spec {
         let module=GetModuleHandleW(wide(dll).as_ptr());
@@ -574,13 +809,13 @@ pub unsafe fn install(){
 unsafe fn find_sdl_pair(base:usize,button:usize,axis:usize)->Option<(usize,usize)>{
     let mut buttons=Vec::new();let mut axes=Vec::new();
     let start=DATA_START.load(Ordering::Acquire);let end=DATA_END.load(Ordering::Acquire);
-    if start<base||end<=start{return None;}
+    if start<base||end<=start||start%8!=0||button==axis||button==0||axis==0{return None;}
     let mut pos=start;
     while pos<end {
         let mut mbi=[0usize;6];
-        if VirtualQuery(pos as *const c_void,&mut mbi,48)==0{break;}
+        if VirtualQuery(pos as *const c_void,&mut mbi,48)==0{return None;}
         let next=mbi[0].checked_add(mbi[3])?.min(end);
-        if next<=pos{break;}
+        if next<=pos{return None;}
         let state=mbi[4] as u32;let protect=(mbi[4]>>32) as u32;
         if mbi[1]==base&&state==0x1000&&protect&0x101==0&&matches!(protect&0xff,0x04|0x08){
             let mut at=pos;
@@ -602,7 +837,7 @@ unsafe fn find_sdl_pair(base:usize,button:usize,axis:usize)->Option<(usize,usize
     }
     if buttons.len()!=1||axes.len()!=1{return None;}
     let pair=(buttons[0],axes[0]);
-    (pair.0.abs_diff(pair.1)<=128).then_some(pair)
+    (pair.0!=pair.1&&pair.0%8==0&&pair.1%8==0&&pair.0.abs_diff(pair.1)<=128).then_some(pair)
 }
 unsafe fn desktop_cached(base:usize){
     if DESKTOP_SCAN.swap(true,Ordering::AcqRel){return;}
@@ -641,6 +876,8 @@ unsafe fn desktop_cached(base:usize){
     }
 }
 pub fn poll_sdl(){
+    if cfg!(feature="diagnostic-no-input-lock"){return;}
+    poll_runtime_imports();
     static POLL:OnceLock<Mutex<(Instant,u8)>>=OnceLock::new();
     let base=HOST.load(Ordering::Acquire);
     if base==0{return;}
@@ -684,6 +921,38 @@ pub fn poll_sdl(){
         let sec=opt+240;put(&mut b,sec,b".data\0\0\0");put(&mut b,sec+8,&0x800u32.to_le_bytes());put(&mut b,sec+12,&0x1000u32.to_le_bytes());put(&mut b,sec+36,&0xc0000040u32.to_le_bytes());
         put(&mut b,0x400,&0x500u32.to_le_bytes());put(&mut b,0x40c,&0x600u32.to_le_bytes());put(&mut b,0x410,&0x700u32.to_le_bytes());
         put(&mut b,0x500,&0x800u64.to_le_bytes());put(&mut b,0x600,b"USER32.dll\0");put(&mut b,0x802,b"GetAsyncKeyState\0");b
+    }
+    #[test] fn data_only_requires_verified_section_not_import_directory(){
+        let mut b=fixture();
+        b[0x98+60..0x98+64].copy_from_slice(&0x400u32.to_le_bytes());
+        b[0x98+120..0x98+128].fill(0);
+        let base=b.as_ptr() as usize;
+        assert!(Pe::open(base,b.len()).is_none());
+        assert_eq!(Pe::data_only(base,b.len()),Some((base+0x1000,base+0x1800)));
+        let sec=0x98+240;
+        b[sec+36..sec+40].copy_from_slice(&0xe0000040u32.to_le_bytes());
+        assert!(Pe::data_only(base,b.len()).is_none());
+    }
+    #[test] fn gamepad_events_neutralized_without_touching_other_events(){
+        let mut axis=[0xabu8;32];axis[..4].copy_from_slice(&0x650u32.to_ne_bytes());
+        let mut expected=axis;expected[24..26].fill(0);
+        assert!(neutral_gamepad_event(&mut axis));assert_eq!(axis,expected);
+        let mut down=[0xabu8;32];down[..4].copy_from_slice(&0x651u32.to_ne_bytes());down[21]=1;
+        let mut expected=down;expected[..4].copy_from_slice(&0x652u32.to_ne_bytes());expected[21]=0;
+        assert!(neutral_gamepad_event(&mut down));assert_eq!(down,expected);
+        assert!(!neutral_gamepad_event(&mut down));assert_eq!(down,expected);
+        let mut other=[0xabu8;32];let copy=other;
+        assert!(!neutral_gamepad_event(&mut other));assert_eq!(other,copy);
+        assert!(!neutral_gamepad_event(&mut other[..8]));
+    }
+    #[test] fn split_runtime_scope_is_exact(){
+        assert!(LARP_HOSTS.contains(&"larp.exe"));
+        assert!(LARP_HOSTS.contains(&"larp-znver5.exe"));
+        assert!(!LARP_HOSTS.contains(&"vodka.exe"));
+        assert!(LARP_RUNTIMES.contains(&"larp_runtime.dll"));
+        assert!(LARP_RUNTIMES.contains(&"larp_runtime_znver5.dll"));
+        assert!(!LARP_RUNTIMES.contains(&"larp_runtime-other.dll"));
+        assert!(!LARP_RUNTIMES.contains(&"SDL3.dll"));
     }
     #[test] fn pe_discovers_named_import(){let b=fixture();let base=b.as_ptr() as usize;let p=Pe::open(base,b.len()).unwrap();assert_eq!(p.data,Some((base+0x1000,base+0x1800)));assert_eq!(p.import_slots().unwrap(),vec![("user32.dll".into(),"GetAsyncKeyState".into(),base+0x700)]);}
     #[test] fn pe_rejects_out_of_bounds_imports(){let mut b=fixture();b[0x98+120..0x98+124].copy_from_slice(&0x1fffu32.to_le_bytes());assert!(Pe::open(b.as_ptr() as usize,b.len()).is_none());}
