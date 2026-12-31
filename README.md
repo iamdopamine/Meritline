@@ -75,46 +75,6 @@ Official release binaries include SHA-256 checksums.
 
 Windows and Linux release builds passed automated validation. Runtime and controller compatibility may vary. Universal compatibility is not guaranteed.
 
-## What's New in v1.8.2
-
-### Community Update
-
-**Built for players. Shaped by the community.**
-
-Meritline v1.8.2 brings together six community pull requests, improving performance, customization, reliability and cross-platform support.
-
-[![Previous release](https://img.shields.io/badge/Previous_release-v1.8.2-107C10?style=for-the-badge&logo=github)](https://github.com/iamdopamine/Meritline/releases/tag/v1.8.2)
-
-### Improvements
-
-- Automated Windows and Linux release builds with SHA-256 checksums.
-- Shared runtime logic across both platforms.
-- Improved English achievement names and descriptions.
-- Improved theme rendering performance.
-- Improved Hub settings navigation, scrolling and mouse interaction.
-- Independent navigation sound setting.
-- Optional keyboard and controller overlay shortcuts.
-- Updated in-game community credits with ten recognized contributors.
-
-### Fixes
-
-- Preserve unreadable achievement progress files.
-- Prevent Backspace input from leaking back into the game.
-- Improved Linux keyboard input and shortcut remapping.
-- Prevent Alt+Tab and Alt+Enter from triggering Hub actions.
-
-### Update directly from the game
-
-Already using Meritline on Windows? Open the Achievement Hub and check for updates using the built-in updater. Manual downloads are also available from [GitHub Releases](https://github.com/iamdopamine/Meritline/releases/latest).
-
-### Contributors
-
-- [@TN-1](https://github.com/TN-1) — Release automation and shared runtime improvements ([#10](https://github.com/iamdopamine/Meritline/pull/10), [#11](https://github.com/iamdopamine/Meritline/pull/11)).
-- [@JGtm](https://github.com/JGtm) — Progress preservation, input fixes and customization options ([#12](https://github.com/iamdopamine/Meritline/pull/12), [#13](https://github.com/iamdopamine/Meritline/pull/13), [#16](https://github.com/iamdopamine/Meritline/pull/16)).
-- [@StrawberryEggRoll](https://github.com/StrawberryEggRoll) — Rendering performance, localization and Hub improvements ([#14](https://github.com/iamdopamine/Meritline/pull/14)).
-
-Windows and Linux release builds passed automated validation. The Windows build was tested in VODKA; Linux in-game validation and end-to-end testing of the published update remain pending.
-
 ## Meritline Adaptive Runtime — MAR 2.0
 
 MAR identifies supported runtime structures and validates native integration paths before using them. Rather than relying exclusively on executable names, image sizes or fixed host addresses, it recognizes verified graphics families and resolves supported paths at runtime.
